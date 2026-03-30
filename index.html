@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="theme-color" content="#0f0e0d">
+<title>AXIOM — Chat</title>
+<link rel="icon" type="image/png" href="icons/axiom-icon-source.png">
+<link rel="alternate icon" type="image/svg+xml" href="icons/axiom-icon.svg">
+<link rel="apple-touch-icon" href="icons/axiom-icon-source.png">
+<link rel="manifest" href="app.webmanifest">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=DM+Serif+Display:ital@0;1&family=IBM+Plex+Mono:wght@300;400;500&family=DM+Sans:wght@300;400;500&display=swap" rel="stylesheet">
+<link href="css/estilos.css" rel="stylesheet">
+</head>
+<body>
+<!-- SIDEBAR -->
+<chat-sidebar></chat-sidebar>
+
+<!-- MAIN CHAT -->
+<main class="main">
+  <chat-topbar></chat-topbar>
+
+  <div class="messages" id="messages">
+    <!-- El historial del chat se insertará aquí dinámicamente -->
+  </div>
+
+  <!-- INPUT -->
+  <chat-input></chat-input>
+</main>
+
+<script src="components/chat-sidebar.js"></script>
+<script src="components/chat-topbar.js"></script>
+<script src="components/chat-input.js"></script>
+<script src="components/chat-message.js"></script>
+<script src="components/chat-typing.js"></script>
+<script src="components/chat-divider.js"></script>
+
+<!-- LIBRERÍAS EXTERNAS -->
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script>
+  pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+</script>
+
+<script src="js/app.js"></script>
+<script>
+  if ('serviceWorker' in navigator) {
+    window.addEventListener('load', async () => {
+      try {
+        await navigator.serviceWorker.register('./sw.js');
+      } catch (error) {
+        console.error('No se pudo registrar el service worker:', error);
+      }
+    });
+  }
+</script>
+</body>
+</html>

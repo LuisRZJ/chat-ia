@@ -1,0 +1,32 @@
+{
+  "id": "/",
+  "name": "AXIOM Chat",
+  "short_name": "AXIOM",
+  "description": "Cliente de chat AXIOM con historial local, escenarios, adjuntos y tema adaptable.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#0f0e0d",
+  "theme_color": "#0f0e0d",
+  "lang": "es",
+  "icons": [
+    {
+      "src": "icons/axiom-icon-source.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "icons/axiom-icon-source.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
+      "src": "icons/axiom-icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}
