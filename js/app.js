@@ -248,6 +248,289 @@ function getBackupSnapshotFromLocalStorage() {
   return snapshot;
 }
 
+function stableStringifyForMerge(value) {
+  if (value === null || typeof value !== 'object') {
+    return JSON.stringify(value);
+  }
+
+  if (Array.isArray(value)) {
+    return `[${value.map((entry) => stableStringifyForMerge(entry)).join(',')}]`;
+  }
+
+  const keys = Object.keys(value).sort();
+  const mapped = keys.map((key) => `${JSON.stringify(key)}:${stableStringifyForMerge(value[key])}`);
+  return `{${mapped.join(',')}}`;
+}
+
+function toTimestamp(value) {
+  const parsed = Date.parse(String(value || ''));
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function pickLaterTimestamp(a, b) {
+  const aTime = toTimestamp(a);
+  const bTime = toTimestamp(b);
+  if (aTime >= bTime) return a || b || new Date().toISOString();
+  return b || a || new Date().toISOString();
+}
+
+function pickEarlierTimestamp(a, b) {
+  const aTime = toTimestamp(a);
+  const bTime = toTimestamp(b);
+  if (!aTime) return b || a || new Date().toISOString();
+  if (!bTime) return a || b || new Date().toISOString();
+  return aTime <= bTime ? a : b;
+}
+
+function parseArraySnapshot(rawValue) {
+  if (Array.isArray(rawValue)) return rawValue;
+  if (typeof rawValue !== 'string') return [];
+
+  try {
+    const parsed = JSON.parse(rawValue);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function normalizeProjectEntry(project, fallbackId) {
+  const base = project && typeof project === 'object' && !Array.isArray(project) ? project : {};
+  const normalizedId = base.id !== null && base.id !== undefined && String(base.id).trim() !== ''
+    ? String(base.id)
+    : fallbackId;
+
+  return {
+    ...base,
+    id: normalizedId,
+    name: typeof base.name === 'string' && base.name.trim() ? base.name.trim() : 'Nuevo Proyecto',
+    icon: typeof base.icon === 'string' && base.icon.trim() ? base.icon : '📁',
+    color: typeof base.color === 'string' && base.color.trim() ? base.color : '#cca457',
+    createdAt: typeof base.createdAt === 'string' && base.createdAt.trim()
+      ? base.createdAt
+      : new Date().toISOString(),
+  };
+}
+
+function mergeProjectEntries(localProject, incomingProject) {
+  return {
+    ...incomingProject,
+    ...localProject,
+    id: localProject.id || incomingProject.id,
+    name: localProject.name || incomingProject.name || 'Nuevo Proyecto',
+    icon: localProject.icon || incomingProject.icon || '📁',
+    color: localProject.color || incomingProject.color || '#cca457',
+    createdAt: pickEarlierTimestamp(localProject.createdAt, incomingProject.createdAt),
+  };
+}
+
+function normalizeMessageEntry(message) {
+  if (!message || typeof message !== 'object' || Array.isArray(message)) {
+    return {
+      role: 'user',
+      content: message === null || message === undefined ? '' : String(message),
+    };
+  }
+
+  return {
+    ...message,
+    role: typeof message.role === 'string' && message.role.trim() ? message.role : 'user',
+  };
+}
+
+function normalizeMessageList(messages) {
+  if (!Array.isArray(messages)) return [];
+  return messages.map((message) => normalizeMessageEntry(message));
+}
+
+function isPrefixBySignature(shortList, longList) {
+  if (shortList.length > longList.length) return false;
+  for (let i = 0; i < shortList.length; i += 1) {
+    if (shortList[i] !== longList[i]) return false;
+  }
+  return true;
+}
+
+function mergeMessageLists(localMessagesRaw, incomingMessagesRaw) {
+  const localMessages = normalizeMessageList(localMessagesRaw);
+  const incomingMessages = normalizeMessageList(incomingMessagesRaw);
+
+  if (localMessages.length === 0) return incomingMessages;
+  if (incomingMessages.length === 0) return localMessages;
+
+  const localSignatures = localMessages.map((message) => stableStringifyForMerge(message));
+  const incomingSignatures = incomingMessages.map((message) => stableStringifyForMerge(message));
+
+  if (isPrefixBySignature(localSignatures, incomingSignatures)) {
+    return incomingMessages;
+  }
+
+  if (isPrefixBySignature(incomingSignatures, localSignatures)) {
+    return localMessages;
+  }
+
+  const merged = [...localMessages];
+  const seen = new Set(localSignatures);
+
+  incomingMessages.forEach((message, index) => {
+    const signature = incomingSignatures[index];
+    if (!seen.has(signature)) {
+      merged.push(message);
+      seen.add(signature);
+    }
+  });
+
+  return merged;
+}
+
+function normalizeChatEntry(chat, fallbackId) {
+  const base = chat && typeof chat === 'object' && !Array.isArray(chat) ? chat : {};
+  const normalizedId = base.id !== null && base.id !== undefined && String(base.id).trim() !== ''
+    ? String(base.id)
+    : fallbackId;
+
+  return {
+    ...base,
+    id: normalizedId,
+    title: typeof base.title === 'string' && base.title.trim() ? base.title : 'Nueva conversación',
+    date: typeof base.date === 'string' && base.date.trim() ? base.date : new Date().toISOString(),
+    model: typeof base.model === 'string' ? base.model : '',
+    messages: normalizeMessageList(base.messages),
+    isArchived: Boolean(base.isArchived),
+    projectId: base.projectId !== null && base.projectId !== undefined && String(base.projectId).trim() !== ''
+      ? String(base.projectId)
+      : null,
+  };
+}
+
+function resolveMergedTitle(localTitle, incomingTitle) {
+  const local = typeof localTitle === 'string' ? localTitle.trim() : '';
+  const incoming = typeof incomingTitle === 'string' ? incomingTitle.trim() : '';
+
+  const localIsGeneric = !local || local === 'Nueva conversación';
+  const incomingIsGeneric = !incoming || incoming === 'Nueva conversación';
+
+  if (localIsGeneric && !incomingIsGeneric) return incoming;
+  if (!localIsGeneric) return local;
+  if (!incomingIsGeneric) return incoming;
+  return local || incoming || 'Nueva conversación';
+}
+
+function mergeChatEntries(localChat, incomingChat) {
+  return {
+    ...incomingChat,
+    ...localChat,
+    id: localChat.id || incomingChat.id,
+    title: resolveMergedTitle(localChat.title, incomingChat.title),
+    date: pickLaterTimestamp(localChat.date, incomingChat.date),
+    model: localChat.model || incomingChat.model || '',
+    messages: mergeMessageLists(localChat.messages, incomingChat.messages),
+    isArchived: Boolean(localChat.isArchived && incomingChat.isArchived),
+    projectId: localChat.projectId || incomingChat.projectId || null,
+  };
+}
+
+function normalizeScalarValue(value, fallback = '') {
+  if (value === null || value === undefined) return fallback;
+  return String(value);
+}
+
+function mergeScalarPreferLocal(localValue, incomingValue, fallback = '') {
+  const local = normalizeScalarValue(localValue, fallback);
+  const incoming = normalizeScalarValue(incomingValue, fallback);
+
+  const localHasMeaningful = local !== '' && local !== fallback;
+  const incomingHasMeaningful = incoming !== '' && incoming !== fallback;
+
+  if (localHasMeaningful && incomingHasMeaningful) return local;
+  if (localHasMeaningful) return local;
+  if (incomingHasMeaningful) return incoming;
+  return local || incoming || fallback;
+}
+
+function mergeProjectsForBackup(localProjectsRaw, incomingProjectsRaw) {
+  const localProjects = parseArraySnapshot(localProjectsRaw);
+  const incomingProjects = parseArraySnapshot(incomingProjectsRaw);
+  const byId = new Map();
+
+  incomingProjects.forEach((project, index) => {
+    const normalized = normalizeProjectEntry(project, `incoming-project-${index}`);
+    byId.set(normalized.id, normalized);
+  });
+
+  localProjects.forEach((project, index) => {
+    const normalized = normalizeProjectEntry(project, `local-project-${index}`);
+    const existing = byId.get(normalized.id);
+    if (!existing) {
+      byId.set(normalized.id, normalized);
+      return;
+    }
+    byId.set(normalized.id, mergeProjectEntries(normalized, existing));
+  });
+
+  const mergedProjects = Array.from(byId.values())
+    .sort((a, b) => toTimestamp(b.createdAt) - toTimestamp(a.createdAt));
+
+  return mergedProjects;
+}
+
+function mergeChatsForBackup(localChatsRaw, incomingChatsRaw, validProjectIds) {
+  const localChats = parseArraySnapshot(localChatsRaw);
+  const incomingChats = parseArraySnapshot(incomingChatsRaw);
+  const byId = new Map();
+
+  incomingChats.forEach((chat, index) => {
+    const normalized = normalizeChatEntry(chat, `incoming-chat-${index}`);
+    byId.set(normalized.id, normalized);
+  });
+
+  localChats.forEach((chat, index) => {
+    const normalized = normalizeChatEntry(chat, `local-chat-${index}`);
+    const existing = byId.get(normalized.id);
+    if (!existing) {
+      byId.set(normalized.id, normalized);
+      return;
+    }
+    byId.set(normalized.id, mergeChatEntries(normalized, existing));
+  });
+
+  const mergedChats = Array.from(byId.values())
+    .map((chat) => {
+      if (!chat.projectId) return chat;
+      return validProjectIds.has(String(chat.projectId))
+        ? chat
+        : { ...chat, projectId: null };
+    })
+    .sort((a, b) => toTimestamp(b.date) - toTimestamp(a.date));
+
+  return mergedChats;
+}
+
+function mergeBackupDataSnapshots(localSnapshot, incomingSnapshot) {
+  const localData = localSnapshot && typeof localSnapshot === 'object' ? localSnapshot : {};
+  const incomingData = incomingSnapshot && typeof incomingSnapshot === 'object' ? incomingSnapshot : {};
+
+  const mergedProjects = mergeProjectsForBackup(localData.axiom_projects, incomingData.axiom_projects);
+  const projectIdSet = new Set(mergedProjects.map((project) => String(project.id)));
+  const mergedChats = mergeChatsForBackup(localData.axiom_chats, incomingData.axiom_chats, projectIdSet);
+
+  return {
+    axiom_api_key: mergeScalarPreferLocal(localData.axiom_api_key, incomingData.axiom_api_key, ''),
+    axiom_model: mergeScalarPreferLocal(localData.axiom_model, incomingData.axiom_model, ''),
+    axiom_custom_model: mergeScalarPreferLocal(localData.axiom_custom_model, incomingData.axiom_custom_model, ''),
+    axiom_theme: mergeScalarPreferLocal(localData.axiom_theme, incomingData.axiom_theme, 'auto'),
+    axiom_chats: JSON.stringify(mergedChats),
+    axiom_projects: JSON.stringify(mergedProjects),
+  };
+}
+
+function countBackupCollections(snapshot) {
+  return {
+    chats: parseArraySnapshot(snapshot.axiom_chats).length,
+    projects: parseArraySnapshot(snapshot.axiom_projects).length,
+  };
+}
+
 function applyBackupSnapshotToLocalStorage(snapshot, remoteModifiedAt = null) {
   if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) {
     throw new Error('El respaldo remoto no contiene un bloque de datos valido.');
@@ -332,10 +615,10 @@ async function backupDataToCloud() {
 }
 
 async function restoreDataFromCloudAndReload(options = {}) {
-  const { skipConfirm = false } = options;
+  const { skipConfirm = false, silentSuccess = false } = options;
 
   if (!skipConfirm) {
-    const confirmed = window.confirm('Esta accion reemplazara tus datos locales con el respaldo remoto. ¿Deseas continuar?');
+    const confirmed = window.confirm('Esta accion fusionara tus datos locales con el respaldo remoto para conservar informacion de ambos lados. ¿Deseas continuar?');
     if (!confirmed) return false;
   }
 
@@ -344,7 +627,17 @@ async function restoreDataFromCloudAndReload(options = {}) {
     throw new Error('La respuesta de restauracion cloud no trae datos validos.');
   }
 
-  applyBackupSnapshotToLocalStorage(result.payload.data, result.payload.modifiedAt || null);
+  const mergedSnapshot = mergeBackupDataSnapshots(getBackupSnapshotFromLocalStorage(), result.payload.data);
+  const mergeCounts = countBackupCollections(mergedSnapshot);
+
+  applyBackupSnapshotToLocalStorage(mergedSnapshot, result.payload.modifiedAt || null);
+  // La fusion deja datos locales no necesariamente iguales al remoto, por eso marcamos cambio local nuevo.
+  markLocalDataModified();
+
+  if (!silentSuccess) {
+    alert(`Fusion completada: ${mergeCounts.chats} conversaciones y ${mergeCounts.projects} proyectos disponibles.`);
+  }
+
   location.reload();
   return true;
 }
@@ -403,7 +696,7 @@ function showCloudFreshnessDecisionModal(statusPayload) {
       setCloudButtonEnabled(restoreBtn, false);
       restoreBtn.innerText = 'Restaurando...';
       try {
-        await restoreDataFromCloudAndReload({ skipConfirm: true });
+        await restoreDataFromCloudAndReload({ skipConfirm: true, silentSuccess: true });
       } catch (error) {
         alert(`No se pudo restaurar el respaldo remoto: ${error.message}`);
         setCloudButtonEnabled(keepLocalBtn, true);
@@ -1123,14 +1416,14 @@ function importAllData(event) {
     }
 
     const { data } = parsed;
-    const keys = ['axiom_api_key', 'axiom_model', 'axiom_custom_model', 'axiom_theme', 'axiom_chats', 'axiom_projects'];
-    keys.forEach(key => {
-      if (key in data && data[key] !== null) {
-        localStorage.setItem(key, data[key]);
-      }
-    });
+    const mergedSnapshot = mergeBackupDataSnapshots(getBackupSnapshotFromLocalStorage(), data);
+    const mergeCounts = countBackupCollections(mergedSnapshot);
 
+    applyBackupSnapshotToLocalStorage(mergedSnapshot, parsed.modifiedAt || null);
+    // Importar + fusionar genera un estado local nuevo que puede no existir aun en nube.
     markLocalDataModified();
+
+    alert(`Importación fusionada: ${mergeCounts.chats} conversaciones y ${mergeCounts.projects} proyectos disponibles.`);
 
     event.target.value = '';
     location.reload();
@@ -1376,7 +1669,7 @@ function setupSettingsModal() {
         <div style="border-top: 1px solid var(--border); margin-bottom: 20px;"></div>
 
         <h4 style="margin-bottom: 6px; font-weight: 500; font-size: 14px; color: var(--text);">Gestión de Datos</h4>
-        <p style="color: var(--text-muted); font-size: 12px; margin-bottom: 14px; line-height: 1.5;">Exporta toda la información de la plataforma (conversaciones, proyectos, configuración) a un archivo JSON. Importa un archivo previo para restaurar el estado completo.</p>
+        <p style="color: var(--text-muted); font-size: 12px; margin-bottom: 14px; line-height: 1.5;">Exporta toda la información de la plataforma (conversaciones, proyectos, configuración) a un archivo JSON. Al importar un archivo, AXIOM fusiona datos locales y externos para minimizar pérdidas.</p>
         
         <div style="display: flex; gap: 10px; margin-bottom: 24px;">
           <button id="settingsExportBtn" class="data-action-btn">
