@@ -6,7 +6,22 @@ let OPENROUTER_API_KEY = localStorage.getItem('axiom_api_key') || "";
 // Modelos soportados:
 // - "mistralai/mistral-small-24b-instruct-2501"
 // - "liquid/lfm-2-24b-a2b"
-let defaultGlobalModel = localStorage.getItem('axiom_model') || "mistralai/mistral-small-24b-instruct-2501";
+const DEFAULT_MODEL_FALLBACK = "mistralai/mistral-small-24b-instruct-2501";
+const CUSTOM_MODEL_STORAGE_KEY = 'axiom_custom_model';
+const BACKUP_STORAGE_KEYS = ['axiom_api_key', 'axiom_model', 'axiom_custom_model', 'axiom_theme', 'axiom_chats', 'axiom_projects'];
+const BACKUP_STORAGE_DEFAULTS = {
+  axiom_api_key: '',
+  axiom_model: '',
+  axiom_custom_model: '',
+  axiom_theme: 'auto',
+  axiom_chats: '[]',
+  axiom_projects: '[]',
+};
+const CLOUD_LOCAL_MODIFIED_AT_KEY = 'axiom_local_modified_at';
+const CLOUD_LAST_REMOTE_MODIFIED_AT_KEY = 'axiom_cloud_last_remote_modified_at';
+const CLOUD_DISMISSED_REMOTE_MODIFIED_SESSION_KEY = 'axiom_cloud_dismissed_remote_modified';
+const CLOUD_DECISION_MODAL_ID = 'cloudSyncDecisionModal';
+let defaultGlobalModel = localStorage.getItem('axiom_model') || DEFAULT_MODEL_FALLBACK;
 let currentTheme = localStorage.getItem('axiom_theme') || 'auto';
 
 // ======================================
@@ -207,6 +222,7 @@ document.addEventListener("DOMContentLoaded", () => {
   setupSettingsModal();
   setupImageViewer();
   setupFileViewer();
+  checkCloudFreshnessOnStartup();
 });
 
 // ======================================
@@ -219,9 +235,209 @@ function closeMobileMenu() {
   if (overlay) overlay.classList.remove('overlay-open');
 }
 
+function markLocalDataModified(timestamp = null) {
+  localStorage.setItem(CLOUD_LOCAL_MODIFIED_AT_KEY, timestamp || new Date().toISOString());
+}
+
+function getBackupSnapshotFromLocalStorage() {
+  const snapshot = {};
+  BACKUP_STORAGE_KEYS.forEach((key) => {
+    const stored = localStorage.getItem(key);
+    snapshot[key] = stored !== null ? stored : BACKUP_STORAGE_DEFAULTS[key];
+  });
+  return snapshot;
+}
+
+function applyBackupSnapshotToLocalStorage(snapshot, remoteModifiedAt = null) {
+  if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) {
+    throw new Error('El respaldo remoto no contiene un bloque de datos valido.');
+  }
+
+  BACKUP_STORAGE_KEYS.forEach((key) => {
+    const hasKey = Object.prototype.hasOwnProperty.call(snapshot, key);
+    const value = hasKey && snapshot[key] !== null && snapshot[key] !== undefined
+      ? String(snapshot[key])
+      : BACKUP_STORAGE_DEFAULTS[key];
+
+    localStorage.setItem(key, value);
+  });
+
+  const effectiveModifiedAt = remoteModifiedAt || new Date().toISOString();
+  localStorage.setItem(CLOUD_LAST_REMOTE_MODIFIED_AT_KEY, effectiveModifiedAt);
+  markLocalDataModified(effectiveModifiedAt);
+}
+
+function setCloudButtonEnabled(button, enabled) {
+  if (!button) return;
+  button.disabled = !enabled;
+  button.style.opacity = enabled ? '1' : '0.45';
+  button.style.cursor = enabled ? 'pointer' : 'not-allowed';
+}
+
+async function cloudRequest(path, options = {}) {
+  const response = await fetch(path, {
+    method: options.method || 'GET',
+    credentials: 'include',
+    headers: {
+      ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+      ...(options.headers || {}),
+    },
+    ...(options.body ? { body: JSON.stringify(options.body) } : {}),
+  });
+
+  let payload = null;
+  try {
+    payload = await response.json();
+  } catch {
+    payload = null;
+  }
+
+  if (!response.ok) {
+    const message = payload && payload.error
+      ? payload.error
+      : `Error HTTP ${response.status}`;
+    const error = new Error(message);
+    error.status = response.status;
+    throw error;
+  }
+
+  return payload || {};
+}
+
+async function getCloudStatus() {
+  return cloudRequest('/api/cloud/status');
+}
+
+async function unlockCloudSession(password) {
+  return cloudRequest('/api/cloud/unlock', {
+    method: 'POST',
+    body: { password },
+  });
+}
+
+async function backupDataToCloud() {
+  const result = await cloudRequest('/api/cloud/backup', {
+    method: 'POST',
+    body: {
+      data: getBackupSnapshotFromLocalStorage(),
+    },
+  });
+
+  if (result && result.modifiedAt) {
+    localStorage.setItem(CLOUD_LAST_REMOTE_MODIFIED_AT_KEY, result.modifiedAt);
+    markLocalDataModified(result.modifiedAt);
+  }
+
+  return result;
+}
+
+async function restoreDataFromCloudAndReload(options = {}) {
+  const { skipConfirm = false } = options;
+
+  if (!skipConfirm) {
+    const confirmed = window.confirm('Esta accion reemplazara tus datos locales con el respaldo remoto. ¿Deseas continuar?');
+    if (!confirmed) return false;
+  }
+
+  const result = await cloudRequest('/api/cloud/restore', { method: 'POST' });
+  if (!result || !result.payload || !result.payload.data) {
+    throw new Error('La respuesta de restauracion cloud no trae datos validos.');
+  }
+
+  applyBackupSnapshotToLocalStorage(result.payload.data, result.payload.modifiedAt || null);
+  location.reload();
+  return true;
+}
+
+function formatCloudTimestamp(timestamp) {
+  if (!timestamp) return 'desconocida';
+  const parsed = new Date(timestamp);
+  if (Number.isNaN(parsed.getTime())) return String(timestamp);
+  return parsed.toLocaleString('es-ES', {
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+function showCloudFreshnessDecisionModal(statusPayload) {
+  if (document.getElementById(CLOUD_DECISION_MODAL_ID)) return;
+
+  const remoteModifiedAt = statusPayload && statusPayload.modifiedAt ? statusPayload.modifiedAt : '';
+  const remoteLabel = formatCloudTimestamp(remoteModifiedAt);
+
+  const modalHTML = `
+    <div id="${CLOUD_DECISION_MODAL_ID}" style="position: fixed; inset: 0; background: rgba(15, 14, 13, 0.94); z-index: 21000; display: flex; align-items: center; justify-content: center; padding: 16px;">
+      <div style="background: var(--surface); border: 1px solid var(--border); border-radius: 10px; width: 480px; max-width: 100%; padding: 24px; box-shadow: 0 20px 60px rgba(0, 0, 0, 0.35);">
+        <h3 style="margin: 0 0 10px; color: var(--text); font-size: 18px; font-weight: 500; letter-spacing: 0.02em;">Respaldo remoto más reciente detectado</h3>
+        <p style="margin: 0 0 16px; color: var(--text-muted); font-size: 13px; line-height: 1.6;">
+          Se detectó una versión cloud más reciente que tus datos locales.<br>
+          Último respaldo remoto: <strong style="color: var(--text);">${remoteLabel}</strong>
+        </p>
+        <div style="display: flex; gap: 10px;">
+          <button id="cloudDecisionKeepLocalBtn" class="data-action-btn" style="flex: 1;">Continuar con datos locales</button>
+          <button id="cloudDecisionRestoreBtn" class="data-action-btn" style="flex: 1; border-color: var(--amber-dim); color: var(--text);">Restaurar</button>
+        </div>
+      </div>
+    </div>
+  `;
+
+  document.body.insertAdjacentHTML('beforeend', modalHTML);
+
+  const modal = document.getElementById(CLOUD_DECISION_MODAL_ID);
+  const keepLocalBtn = document.getElementById('cloudDecisionKeepLocalBtn');
+  const restoreBtn = document.getElementById('cloudDecisionRestoreBtn');
+
+  if (keepLocalBtn) {
+    keepLocalBtn.onclick = () => {
+      sessionStorage.setItem(CLOUD_DISMISSED_REMOTE_MODIFIED_SESSION_KEY, remoteModifiedAt || '__unknown__');
+      if (modal) modal.remove();
+    };
+  }
+
+  if (restoreBtn) {
+    restoreBtn.onclick = async () => {
+      setCloudButtonEnabled(keepLocalBtn, false);
+      setCloudButtonEnabled(restoreBtn, false);
+      restoreBtn.innerText = 'Restaurando...';
+      try {
+        await restoreDataFromCloudAndReload({ skipConfirm: true });
+      } catch (error) {
+        alert(`No se pudo restaurar el respaldo remoto: ${error.message}`);
+        setCloudButtonEnabled(keepLocalBtn, true);
+        setCloudButtonEnabled(restoreBtn, true);
+        restoreBtn.innerText = 'Restaurar';
+      }
+    };
+  }
+}
+
+async function checkCloudFreshnessOnStartup() {
+  try {
+    const status = await getCloudStatus();
+    if (!status || !status.authenticated || !status.hasBackup || !status.modifiedAt) return;
+
+    localStorage.setItem(CLOUD_LAST_REMOTE_MODIFIED_AT_KEY, status.modifiedAt);
+
+    const localModifiedAt = localStorage.getItem(CLOUD_LOCAL_MODIFIED_AT_KEY) || '';
+    const dismissedForSession = sessionStorage.getItem(CLOUD_DISMISSED_REMOTE_MODIFIED_SESSION_KEY) || '';
+
+    const isRemoteNewer = !localModifiedAt || status.modifiedAt > localModifiedAt;
+    if (!isRemoteNewer) return;
+    if (dismissedForSession && dismissedForSession === status.modifiedAt) return;
+
+    showCloudFreshnessDecisionModal(status);
+  } catch (error) {
+    console.error('No se pudo verificar el estado cloud al iniciar:', error);
+  }
+}
+
 function saveState() {
   localStorage.setItem('axiom_chats', JSON.stringify(chatHistory));
   localStorage.setItem('axiom_projects', JSON.stringify(projects));
+  markLocalDataModified();
   renderHistoryList();
 }
 
@@ -239,6 +455,8 @@ function updateTopbarModel(modelId) {
       modelText.innerText = "mistral-small-2603";
     } else if (modelId === "google/gemini-2.5-flash") {
       modelText.innerText = "gemini-2.5-flash";
+    } else if (modelId && modelId.trim()) {
+      modelText.innerText = modelId;
     } else {
       modelText.innerText = "mistralai/mistral-small";
     }
@@ -276,7 +494,7 @@ function loadChat(id) {
     const inputEl = document.querySelector('chat-input');
     renderCurrentChat(chat.isArchived); // Pasamos modo estricto
     
-    updateTopbarModel(chat.model || "mistralai/mistral-small-24b-instruct-2501");
+    updateTopbarModel(chat.model || defaultGlobalModel);
     
     if (chat.isArchived) {
       if (inputEl) inputEl.style.display = 'none';
@@ -863,6 +1081,7 @@ function exportAllData() {
     data: {
       axiom_api_key:  localStorage.getItem('axiom_api_key')  ?? '',
       axiom_model:    localStorage.getItem('axiom_model')    ?? '',
+      axiom_custom_model: localStorage.getItem(CUSTOM_MODEL_STORAGE_KEY) ?? '',
       axiom_theme:    localStorage.getItem('axiom_theme')    ?? 'auto',
       axiom_chats:    localStorage.getItem('axiom_chats')    ?? '[]',
       axiom_projects: localStorage.getItem('axiom_projects') ?? '[]',
@@ -904,12 +1123,14 @@ function importAllData(event) {
     }
 
     const { data } = parsed;
-    const keys = ['axiom_api_key', 'axiom_model', 'axiom_theme', 'axiom_chats', 'axiom_projects'];
+    const keys = ['axiom_api_key', 'axiom_model', 'axiom_custom_model', 'axiom_theme', 'axiom_chats', 'axiom_projects'];
     keys.forEach(key => {
       if (key in data && data[key] !== null) {
         localStorage.setItem(key, data[key]);
       }
     });
+
+    markLocalDataModified();
 
     event.target.value = '';
     location.reload();
@@ -1132,6 +1353,25 @@ function setupSettingsModal() {
           </div>
           
         </div>
+
+        <h4 style="margin-bottom: 8px; font-weight: 500; font-size: 14px; color: var(--text);">Modelo OpenRouter Personalizado (ID)</h4>
+        <p style="color: var(--text-muted); font-size: 12px; margin-bottom: 10px; line-height: 1.5;">Introduce la ID exacta del modelo (formato proveedor/modelo). Al guardarla, se aplica como modelo por defecto para nuevas conversaciones.</p>
+        <input type="text" id="settingsCustomModelInput" placeholder="ej: openai/gpt-4.1-mini" style="width: 100%; padding: 12px 14px; background: var(--bg); border: 1px solid var(--border); color: var(--text); border-radius: var(--radius); font-family: inherit; font-size: 14px; margin-bottom: 10px; outline: none; transition: border-color 0.2s;" onfocus="this.style.borderColor='var(--amber-dim)'" onblur="this.style.borderColor='var(--border)'" />
+        <div style="display: flex; gap: 10px; margin-bottom: 24px;">
+          <button id="settingsCustomModelValidateBtn" class="data-action-btn">Validar ID</button>
+          <button id="settingsCustomModelSaveBtn" class="data-action-btn">Guardar ID</button>
+          <button id="settingsCustomModelClearBtn" class="data-action-btn" style="color: #d15555; border-color: rgba(209, 85, 85, 0.35);">Borrar ID</button>
+        </div>
+
+        <h4 style="margin-bottom: 8px; font-weight: 500; font-size: 14px; color: var(--text);">Respaldo en Nube (GitHub)</h4>
+        <p style="color: var(--text-muted); font-size: 12px; margin-bottom: 10px; line-height: 1.5;">Desbloquea el modo cloud con tu contraseña privada, luego podrás respaldar o restaurar el estado global desde GitHub.</p>
+        <input type="password" id="settingsCloudPasswordInput" placeholder="Contraseña cloud" style="width: 100%; padding: 12px 14px; background: var(--bg); border: 1px solid var(--border); color: var(--text); border-radius: var(--radius); font-family: inherit; font-size: 14px; margin-bottom: 10px; outline: none; transition: border-color 0.2s;" onfocus="this.style.borderColor='var(--amber-dim)'" onblur="this.style.borderColor='var(--border)'" />
+        <div style="display: flex; gap: 10px; margin-bottom: 10px;">
+          <button id="settingsCloudUnlockBtn" class="data-action-btn">Desbloquear Nube</button>
+          <button id="settingsCloudBackupBtn" class="data-action-btn" disabled style="opacity: 0.45; cursor: not-allowed;">Respaldar en Nube</button>
+          <button id="settingsCloudRestoreBtn" class="data-action-btn" disabled style="opacity: 0.45; cursor: not-allowed;">Restaurar desde Nube</button>
+        </div>
+        <p id="settingsCloudStatusText" style="color: var(--text-muted); font-size: 12px; margin-bottom: 24px; line-height: 1.5;">Nube bloqueada. Desbloquea con tu contraseña para habilitar operaciones remotas.</p>
         
         <div style="border-top: 1px solid var(--border); margin-bottom: 20px;"></div>
 
@@ -1167,13 +1407,115 @@ function openSettingsModal() {
   const options = modal.querySelectorAll('.settings-option');
   const apiKeyInput = document.getElementById('settingsApiKeyInput');
   const themeOptions = modal.querySelectorAll('.theme-option');
+  const customModelInput = document.getElementById('settingsCustomModelInput');
+  const customModelValidateBtn = document.getElementById('settingsCustomModelValidateBtn');
+  const customModelSaveBtn = document.getElementById('settingsCustomModelSaveBtn');
+  const customModelClearBtn = document.getElementById('settingsCustomModelClearBtn');
+  const cloudPasswordInput = document.getElementById('settingsCloudPasswordInput');
+  const cloudUnlockBtn = document.getElementById('settingsCloudUnlockBtn');
+  const cloudBackupBtn = document.getElementById('settingsCloudBackupBtn');
+  const cloudRestoreBtn = document.getElementById('settingsCloudRestoreBtn');
+  const cloudStatusText = document.getElementById('settingsCloudStatusText');
 
   if (apiKeyInput) apiKeyInput.value = OPENROUTER_API_KEY;
+  if (customModelInput) customModelInput.value = localStorage.getItem(CUSTOM_MODEL_STORAGE_KEY) || '';
 
   let themeDraft = currentTheme;
 
   // Set UI selection based on state
   let selectedDraft = defaultGlobalModel;
+
+  const hasPresetSelection = () => Array.from(options).some(opt => opt.classList.contains('selected'));
+
+  const getCustomModelDraft = () => customModelInput ? customModelInput.value.trim() : '';
+
+  const validateCustomModelFormat = (customModelId) => {
+    if (!customModelId) {
+      return { valid: false, message: 'Debes escribir una ID de modelo para guardarla.' };
+    }
+    if (!customModelId.includes('/')) {
+      return { valid: false, message: 'La ID parece invalida. Usa el formato proveedor/modelo (ejemplo: openai/gpt-4.1-mini).' };
+    }
+    return { valid: true };
+  };
+
+  const applyCustomModelAsDefault = (customModelId) => {
+    localStorage.setItem(CUSTOM_MODEL_STORAGE_KEY, customModelId);
+    selectedDraft = customModelId;
+    defaultGlobalModel = customModelId;
+    localStorage.setItem('axiom_model', defaultGlobalModel);
+    options.forEach(o => o.classList.remove('selected'));
+  };
+
+  const setCloudStatusText = (message, tone = 'muted') => {
+    if (!cloudStatusText) return;
+    cloudStatusText.innerText = message;
+    if (tone === 'ok') {
+      cloudStatusText.style.color = 'var(--text)';
+    } else if (tone === 'warn') {
+      cloudStatusText.style.color = '#d5a45d';
+    } else if (tone === 'error') {
+      cloudStatusText.style.color = '#d15555';
+    } else {
+      cloudStatusText.style.color = 'var(--text-muted)';
+    }
+  };
+
+  const setCloudActionAvailability = (enabled) => {
+    setCloudButtonEnabled(cloudBackupBtn, enabled);
+    setCloudButtonEnabled(cloudRestoreBtn, enabled);
+  };
+
+  const refreshCloudStatus = async (silent = false) => {
+    try {
+      const status = await getCloudStatus();
+
+      if (!status.authenticated) {
+        setCloudActionAvailability(false);
+        setCloudStatusText('Nube bloqueada. Desbloquea con tu contraseña para habilitar operaciones remotas.', 'muted');
+        return status;
+      }
+
+      setCloudActionAvailability(true);
+
+      if (status.hasBackup) {
+        setCloudStatusText(`Nube desbloqueada. Último respaldo remoto: ${formatCloudTimestamp(status.modifiedAt)}.`, 'ok');
+        if (status.modifiedAt) {
+          localStorage.setItem(CLOUD_LAST_REMOTE_MODIFIED_AT_KEY, status.modifiedAt);
+        }
+      } else {
+        setCloudStatusText('Nube desbloqueada. No hay respaldo remoto todavía.', 'warn');
+      }
+
+      return status;
+    } catch (error) {
+      setCloudActionAvailability(false);
+      setCloudStatusText(`No se pudo consultar el estado cloud: ${error.message}`, 'error');
+      if (!silent) {
+        alert(`No se pudo consultar el estado cloud: ${error.message}`);
+      }
+      return null;
+    }
+  };
+
+  if (customModelInput) {
+    customModelInput.oninput = () => {
+      const typedModelId = customModelInput.value.trim();
+
+      if (typedModelId) {
+        options.forEach(o => o.classList.remove('selected'));
+        selectedDraft = typedModelId;
+        return;
+      }
+
+      if (!hasPresetSelection()) {
+        selectedDraft = DEFAULT_MODEL_FALLBACK;
+        options.forEach(opt => {
+          opt.classList.toggle('selected', opt.getAttribute('data-model') === selectedDraft);
+        });
+      }
+    };
+  }
   
   options.forEach(opt => {
     opt.classList.remove('selected');
@@ -1208,28 +1550,223 @@ function openSettingsModal() {
   if (exportBtn) exportBtn.onclick = exportAllData;
   if (importBtn) importBtn.onclick = () => importFileInput.click();
   if (importFileInput) importFileInput.onchange = importAllData;
+
+  if (cloudPasswordInput) {
+    cloudPasswordInput.onkeydown = (event) => {
+      if (event.key === 'Enter' && cloudUnlockBtn) {
+        event.preventDefault();
+        cloudUnlockBtn.click();
+      }
+    };
+  }
+
+  if (cloudUnlockBtn) {
+    cloudUnlockBtn.onclick = async () => {
+      const password = cloudPasswordInput ? cloudPasswordInput.value.trim() : '';
+      if (!password) {
+        alert('Ingresa la contraseña cloud para desbloquear el acceso remoto.');
+        return;
+      }
+
+      const originalLabel = cloudUnlockBtn.innerText;
+      setCloudButtonEnabled(cloudUnlockBtn, false);
+      cloudUnlockBtn.innerText = 'Desbloqueando...';
+
+      try {
+        await unlockCloudSession(password);
+        if (cloudPasswordInput) cloudPasswordInput.value = '';
+        await refreshCloudStatus(true);
+        alert('Acceso cloud habilitado por 7 días en este navegador.');
+      } catch (error) {
+        alert(`No se pudo desbloquear el acceso cloud: ${error.message}`);
+      } finally {
+        setCloudButtonEnabled(cloudUnlockBtn, true);
+        cloudUnlockBtn.innerText = originalLabel;
+      }
+    };
+  }
+
+  if (cloudBackupBtn) {
+    cloudBackupBtn.onclick = async () => {
+      const originalLabel = cloudBackupBtn.innerText;
+      setCloudButtonEnabled(cloudBackupBtn, false);
+      cloudBackupBtn.innerText = 'Respaldando...';
+
+      try {
+        const result = await backupDataToCloud();
+        alert(`Respaldo cloud completado. Marca remota: ${formatCloudTimestamp(result.modifiedAt)}.`);
+      } catch (error) {
+        alert(`No se pudo completar el respaldo cloud: ${error.message}`);
+      } finally {
+        cloudBackupBtn.innerText = originalLabel;
+        await refreshCloudStatus(true);
+      }
+    };
+  }
+
+  if (cloudRestoreBtn) {
+    cloudRestoreBtn.onclick = async () => {
+      try {
+        await restoreDataFromCloudAndReload({ skipConfirm: false });
+      } catch (error) {
+        alert(`No se pudo restaurar el respaldo cloud: ${error.message}`);
+      }
+    };
+  }
+
+  refreshCloudStatus(true);
+
+  if (customModelValidateBtn) {
+    customModelValidateBtn.onclick = async () => {
+      const customModelId = getCustomModelDraft();
+      const formatCheck = validateCustomModelFormat(customModelId);
+      if (!formatCheck.valid) {
+        alert(formatCheck.message);
+        return;
+      }
+
+      const originalLabel = customModelValidateBtn.innerText;
+      customModelValidateBtn.disabled = true;
+      customModelValidateBtn.style.opacity = '0.65';
+      customModelValidateBtn.innerText = 'Validando...';
+
+      try {
+        const apiKeyRaw = apiKeyInput ? apiKeyInput.value.trim() : OPENROUTER_API_KEY;
+        const normalizedApiKey = apiKeyRaw.replace(/^Bearer\s+/i, '').replace(/^['\"]|['\"]$/g, '').trim();
+        const headers = { 'Content-Type': 'application/json' };
+        if (normalizedApiKey && normalizedApiKey.length >= 10) {
+          headers['Authorization'] = `Bearer ${normalizedApiKey}`;
+        }
+
+        const response = await fetch('https://openrouter.ai/api/v1/models', {
+          method: 'GET',
+          headers
+        });
+
+        if (!response.ok) {
+          throw new Error(`Error API: ${response.status}`);
+        }
+
+        const payload = await response.json();
+        const models = Array.isArray(payload && payload.data) ? payload.data : [];
+        const exists = models.some(model => model && typeof model.id === 'string' && model.id.toLowerCase() === customModelId.toLowerCase());
+
+        if (exists) {
+          alert(`ID validada correctamente en OpenRouter:\n${customModelId}`);
+        } else {
+          alert(`No se encontró la ID \"${customModelId}\" en el catálogo de OpenRouter.`);
+        }
+      } catch (error) {
+        console.error('No se pudo validar la ID de modelo en OpenRouter:', error);
+        alert(`No se pudo validar la ID con OpenRouter.\n\n${error.message}`);
+      } finally {
+        customModelValidateBtn.disabled = false;
+        customModelValidateBtn.style.opacity = '1';
+        customModelValidateBtn.innerText = originalLabel;
+      }
+    };
+  }
+  
+  if (customModelSaveBtn) {
+    customModelSaveBtn.onclick = () => {
+      const customModelId = getCustomModelDraft();
+      const formatCheck = validateCustomModelFormat(customModelId);
+      if (!formatCheck.valid) {
+        alert(formatCheck.message);
+        return;
+      }
+
+      applyCustomModelAsDefault(customModelId);
+      markLocalDataModified();
+      if (!currentChatId) {
+        updateTopbarModel(defaultGlobalModel);
+      }
+
+      alert('Modelo personalizado guardado y aplicado por defecto.');
+    };
+  }
+
+  if (customModelClearBtn) {
+    customModelClearBtn.onclick = () => {
+      const customStoredId = localStorage.getItem(CUSTOM_MODEL_STORAGE_KEY) || '';
+      localStorage.removeItem(CUSTOM_MODEL_STORAGE_KEY);
+      if (customStoredId) {
+        markLocalDataModified();
+      }
+      if (customModelInput) customModelInput.value = '';
+
+      if (selectedDraft === customStoredId) {
+        selectedDraft = DEFAULT_MODEL_FALLBACK;
+      }
+
+      options.forEach(opt => {
+        opt.classList.toggle('selected', opt.getAttribute('data-model') === selectedDraft);
+      });
+
+      if (defaultGlobalModel === customStoredId) {
+        defaultGlobalModel = selectedDraft || DEFAULT_MODEL_FALLBACK;
+        localStorage.setItem('axiom_model', defaultGlobalModel);
+        markLocalDataModified();
+        if (!currentChatId) {
+          updateTopbarModel(defaultGlobalModel);
+        }
+      }
+
+      alert('Modelo personalizado eliminado.');
+    };
+  }
   
   const closeModal = () => {
     modal.style.display = 'none';
     options.forEach(opt => opt.onclick = null);
     themeOptions.forEach(opt => opt.onclick = null);
+    if (customModelInput) customModelInput.oninput = null;
+    if (cloudPasswordInput) cloudPasswordInput.onkeydown = null;
     if (importFileInput) importFileInput.onchange = null;
+    if (cloudUnlockBtn) cloudUnlockBtn.onclick = null;
+    if (cloudBackupBtn) cloudBackupBtn.onclick = null;
+    if (cloudRestoreBtn) cloudRestoreBtn.onclick = null;
+    if (customModelValidateBtn) customModelValidateBtn.onclick = null;
+    if (customModelSaveBtn) customModelSaveBtn.onclick = null;
+    if (customModelClearBtn) customModelClearBtn.onclick = null;
   };
   
   cancelBtn.onclick = closeModal;
   
   saveBtn.onclick = () => {
+    const previousApiKey = OPENROUTER_API_KEY;
+    const previousModel = defaultGlobalModel;
+    const previousTheme = currentTheme;
+
     if (apiKeyInput) {
       OPENROUTER_API_KEY = apiKeyInput.value.trim();
       localStorage.setItem('axiom_api_key', OPENROUTER_API_KEY);
     }
-    
-    defaultGlobalModel = selectedDraft;
-    localStorage.setItem('axiom_model', defaultGlobalModel);
+
+    const customModelDraft = getCustomModelDraft();
+    const shouldApplyCustom = customModelDraft && !hasPresetSelection();
+    if (shouldApplyCustom) {
+      const formatCheck = validateCustomModelFormat(customModelDraft);
+      if (!formatCheck.valid) {
+        alert(formatCheck.message);
+        return;
+      }
+      applyCustomModelAsDefault(customModelDraft);
+    } else {
+      defaultGlobalModel = selectedDraft;
+      localStorage.setItem('axiom_model', defaultGlobalModel);
+    }
 
     currentTheme = themeDraft;
     localStorage.setItem('axiom_theme', currentTheme);
     applyTheme(currentTheme);
+
+    const hasLocalChanges = previousApiKey !== OPENROUTER_API_KEY
+      || previousModel !== defaultGlobalModel
+      || previousTheme !== currentTheme;
+    if (hasLocalChanges) {
+      markLocalDataModified();
+    }
     
     // Si estamos en la pantalla vacía de bienvenida (Fantasma), 
     // actualizar el badge inmediatamente para el inminente chat.
@@ -1962,7 +2499,7 @@ async function generateAIResponse() {
     // Resolver modelo en uso o legado dinámico 
     const isPhantom = !currentChatId;
     const currentChat = isPhantom ? null : chatHistory.find(c => c.id === currentChatId);
-    const activeModel = currentChat ? (currentChat.model || "mistralai/mistral-small-24b-instruct-2501") : defaultGlobalModel;
+    const activeModel = currentChat ? (currentChat.model || defaultGlobalModel) : defaultGlobalModel;
     
     // Algoritmo analítico de restricción
     let maxWordsContext = activeModel === "mistralai/mistral-small-2603" ? 120000 : 16000;
