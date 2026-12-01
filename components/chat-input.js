@@ -15,6 +15,10 @@ class ChatInput extends HTMLElement {
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
           Modo Escenarios activo · clic para desactivar
         </div>
+        <div id="canvasBadge" class="scenario-badge" style="display: none;">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
+          Canvas activo · clic para desactivar
+        </div>
         <div class="input-wrapper">
           <textarea
             class="chat-input"
@@ -27,7 +31,7 @@ class ChatInput extends HTMLElement {
           <div class="input-footer">
             <div class="input-tools">
               <input type="file" id="fileUploader" multiple style="display: none;" accept="image/*, application/pdf, .txt, .md, .csv, .json, .js, .py, .html, .css, .xml">
-              <button class="tool-btn" id="attachBtn" title="Adjuntar (Imágenes, PDF, Texto, Código)">
+              <button class="tool-btn" id="attachBtn" title="Adjuntar (Imágenes, PDF, Texto, Código) · o pega con Ctrl+V">
                 <svg width="15" height="15" viewBox="0 0 15 15" fill="none">
                   <path d="M12 7.5l-5 5a3.5 3.5 0 01-5-5l6-6a2 2 0 013 3L5 10a.5.5 0 01-1-1l5.5-5.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
                 </svg>
@@ -57,7 +61,7 @@ class ChatInput extends HTMLElement {
           <div id="scenarioOptionsList"></div>
           <button id="scenarioAddOption" class="scenario-add-option" type="button">+ Agregar opción</button>
         </div>
-        <p class="hint">Enter para enviar · Shift+Enter para nueva línea</p>
+        <p class="hint">Enter para enviar · Shift+Enter para nueva línea · Ctrl+V para pegar imágenes/archivos</p>
       </div>
     `;
 
@@ -66,9 +70,51 @@ class ChatInput extends HTMLElement {
     const toolsBtn = this.querySelector('#toolsBtn');
     const toolsWrapper = this.querySelector('#toolsBtnWrapper');
     const scenarioBadge = this.querySelector('#scenarioBadge');
+    const canvasBadge = this.querySelector('#canvasBadge');
     const scenarioAddBtn = this.querySelector('#scenarioAddOption');
     
     attachBtn.addEventListener('click', () => fileUploader.click());
+
+    // Pegar desde el portapapeles (Ctrl+V / Cmd+V): imágenes, capturas,
+    // PDF y archivos de texto/código se añaden como adjuntos sin abrir el
+    // explorador de archivos.
+    const supportedExtensions = ['.txt', '.md', '.csv', '.json', '.js', '.py', '.html', '.css', '.xml'];
+    const isSupportedPastedFile = (file) => {
+      if (!file) return false;
+      if (file.type && (file.type.startsWith('image/') || file.type === 'application/pdf' || file.type.startsWith('text/'))) return true;
+      const name = (file.name || '').toLowerCase();
+      return supportedExtensions.some((ext) => name.endsWith(ext));
+    };
+
+    const handlePaste = (e) => {
+      const files = e.clipboardData ? Array.from(e.clipboardData.files || []) : [];
+      if (!files.length) return;
+
+      // No robar el pegado dentro de modales (ajustes, memoria, etc.).
+      const settingsModal = document.getElementById('settingsModal');
+      if (settingsModal && settingsModal.style.display === 'flex') return;
+      if (document.getElementById('appDialogOverlay')) return;
+      if (document.querySelector('.memory-modal-overlay')) return;
+
+      // No interceptar campos de texto ajenos a este input.
+      const target = e.target;
+      if (target && (target.tagName === 'TEXTAREA' || target.tagName === 'INPUT') && !this.contains(target)) return;
+
+      const supportedFiles = files.filter(isSupportedPastedFile);
+      if (!supportedFiles.length) return;
+
+      e.preventDefault();
+      supportedFiles.forEach((file) => {
+        if (!this.selectedFiles.some((f) => f.name === file.name && f.size === file.size && f.type === file.type)) {
+          this.selectedFiles.push(file);
+        }
+      });
+      this.renderAttachments();
+      const chatInput = this.querySelector('#chatInput');
+      if (chatInput) chatInput.focus({ preventScroll: true });
+    };
+
+    document.addEventListener('paste', handlePaste);
     
     fileUploader.addEventListener('change', (e) => {
       const files = Array.from(e.target.files);
@@ -93,6 +139,13 @@ class ChatInput extends HTMLElement {
     scenarioBadge.addEventListener('click', () => {
       this.deactivateScenarios();
     });
+
+    // Canvas badge — deactivate on click
+    if (canvasBadge) {
+      canvasBadge.addEventListener('click', () => {
+        this.deactivateCanvas();
+      });
+    }
 
     if (scenarioAddBtn) {
       scenarioAddBtn.addEventListener('click', () => {
@@ -196,22 +249,34 @@ class ChatInput extends HTMLElement {
 
   openDropdown() {
     const wrapper = this.querySelector('#toolsBtnWrapper');
-    let dd = wrapper.querySelector('.tools-dropdown');
+    let dd = document.querySelector('.tools-dropdown');
     if (dd) { dd.remove(); }
 
-    const isActive = this.activeTool === 'escenarios';
+    const isScenariosActive = this.activeTool === 'escenarios';
+    const isCanvasActive = this.activeTool === 'canvas';
     dd = document.createElement('div');
     dd.className = 'tools-dropdown';
     dd.innerHTML = `
-      <button class="tools-dropdown-item ${isActive ? 'selected' : ''}" data-tool="escenarios" type="button">
+      <button class="tools-dropdown-item ${isScenariosActive ? 'selected' : ''}" data-tool="escenarios" type="button">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
         Escenarios
         <svg class="check-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
       </button>
+      <button class="tools-dropdown-item ${isCanvasActive ? 'selected' : ''}" data-tool="canvas" type="button">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
+        Canvas
+        <svg class="check-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+      </button>
     `;
 
-    wrapper.appendChild(dd);
+    // Portal: el dropdown vive en <body> con posición fija para que el
+    // overflow:hidden del input no recorte su parte superior.
+    document.body.appendChild(dd);
+    this.positionDropdown(dd);
     this.dropdownOpen = true;
+    this._dropdownResizeHandler = () => this.positionDropdown(dd);
+    window.addEventListener('resize', this._dropdownResizeHandler);
+    window.addEventListener('scroll', this._dropdownResizeHandler, true);
 
     dd.querySelector('[data-tool="escenarios"]').addEventListener('click', (e) => {
       e.stopPropagation();
@@ -222,15 +287,41 @@ class ChatInput extends HTMLElement {
       }
       this.closeDropdown();
     });
+
+    dd.querySelector('[data-tool="canvas"]').addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (this.activeTool === 'canvas') {
+        this.deactivateCanvas();
+      } else {
+        this.activateCanvas();
+      }
+      this.closeDropdown();
+    });
+  }
+
+  positionDropdown(dd) {
+    const wrapper = this.querySelector('#toolsBtnWrapper');
+    if (!wrapper || !dd) return;
+    const rect = wrapper.getBoundingClientRect();
+    dd.style.position = 'fixed';
+    dd.style.left = `${rect.left}px`;
+    dd.style.bottom = `${window.innerHeight - rect.top + 6}px`;
+    dd.style.top = 'auto';
   }
 
   closeDropdown() {
-    const dd = this.querySelector('.tools-dropdown');
+    const dd = document.querySelector('.tools-dropdown');
     if (dd) dd.remove();
     this.dropdownOpen = false;
+    if (this._dropdownResizeHandler) {
+      window.removeEventListener('resize', this._dropdownResizeHandler);
+      window.removeEventListener('scroll', this._dropdownResizeHandler, true);
+      this._dropdownResizeHandler = null;
+    }
   }
 
   activateScenarios() {
+    if (this.activeTool === 'canvas') this.deactivateCanvas();
     this.activeTool = 'escenarios';
     const input = this.querySelector('#chatInput');
     const fields = this.querySelector('#scenarioFields');
@@ -245,6 +336,7 @@ class ChatInput extends HTMLElement {
   }
 
   deactivateScenarios() {
+    if (this.activeTool !== 'escenarios') return;
     this.activeTool = null;
     const input = this.querySelector('#chatInput');
     const fields = this.querySelector('#scenarioFields');
@@ -259,7 +351,35 @@ class ChatInput extends HTMLElement {
     this.renderScenarioOptions();
   }
 
+  activateCanvas() {
+    if (this.activeTool === 'escenarios') this.deactivateScenarios();
+    this.activeTool = 'canvas';
+    const input = this.querySelector('#chatInput');
+    const badge = this.querySelector('#canvasBadge');
+    const btn = this.querySelector('#toolsBtn');
+
+    input.placeholder = 'Describe lo que quieres crear en el canvas...';
+    if (badge) badge.style.display = 'flex';
+    btn.classList.add('active');
+    input.focus({ preventScroll: true });
+  }
+
+  deactivateCanvas() {
+    if (this.activeTool !== 'canvas') return;
+    this.activeTool = null;
+    const input = this.querySelector('#chatInput');
+    const badge = this.querySelector('#canvasBadge');
+    const btn = this.querySelector('#toolsBtn');
+
+    input.placeholder = 'Escribe un mensaje...';
+    if (badge) badge.style.display = 'none';
+    btn.classList.remove('active');
+  }
+
   getToolData() {
+    if (this.activeTool === 'canvas') {
+      return { tool: 'canvas', valid: true };
+    }
     if (this.activeTool !== 'escenarios') return null;
 
     const scenario = (this.querySelector('#chatInput')?.value || '').trim();

@@ -97,14 +97,21 @@ function verifySessionToken(token, secret) {
   }
 }
 
+// En desarrollo local (http://localhost) algunos navegadores descartan las
+// cookies con flag "Secure". CLOUD_INSECURE_COOKIES=1 lo desactiva y solo debe
+// usarse en el entorno local; en produccion la cookie sigue siendo Secure.
+function getSecureFlag() {
+  return process.env.CLOUD_INSECURE_COOKIES === '1' ? '' : '; Secure';
+}
+
 function setSessionCookie(res, secret) {
   const token = createSessionToken(secret);
-  const cookie = `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}; Max-Age=${SESSION_MAX_AGE_SECONDS}; Path=/; HttpOnly; Secure; SameSite=Strict`;
+  const cookie = `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}; Max-Age=${SESSION_MAX_AGE_SECONDS}; Path=/; HttpOnly${getSecureFlag()}; SameSite=Strict`;
   appendSetCookie(res, cookie);
 }
 
 function clearSessionCookie(res) {
-  const cookie = `${SESSION_COOKIE_NAME}=; Max-Age=0; Path=/; HttpOnly; Secure; SameSite=Strict`;
+  const cookie = `${SESSION_COOKIE_NAME}=; Max-Age=0; Path=/; HttpOnly${getSecureFlag()}; SameSite=Strict`;
   appendSetCookie(res, cookie);
 }
 
@@ -146,7 +153,7 @@ function getEnvOrThrow(name) {
   return value;
 }
 
-async function readJsonBody(req) {
+async function readJsonBody(req, options = {}) {
   if (req.body && typeof req.body === 'object') {
     return req.body;
   }
@@ -155,23 +162,69 @@ async function readJsonBody(req) {
     return JSON.parse(req.body);
   }
 
+  const timeoutMs = options.timeoutMs || 15000;
+
   return await new Promise((resolve, reject) => {
     let raw = '';
-    req.on('data', (chunk) => {
+    let settled = false;
+    let timer = null;
+
+    const cleanup = () => {
+      if (timer) clearTimeout(timer);
+      req.off('data', onData);
+      req.off('end', onEnd);
+      req.off('error', onError);
+      req.off('aborted', onAborted);
+    };
+
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      fn(value);
+    };
+
+    const fail = (error) => finish(reject, error);
+
+    const onData = (chunk) => {
       raw += chunk;
-    });
-    req.on('end', () => {
+    };
+
+    const onEnd = () => {
       if (!raw.trim()) {
-        resolve({});
+        finish(resolve, {});
         return;
       }
       try {
-        resolve(JSON.parse(raw));
+        finish(resolve, JSON.parse(raw));
       } catch (error) {
-        reject(error);
+        fail(error);
       }
-    });
-    req.on('error', reject);
+    };
+
+    const onError = (error) => fail(error);
+    const onAborted = () => {
+      const error = new Error('El cliente cancelo la solicitud antes de enviar el cuerpo.');
+      error.status = 400;
+      fail(error);
+    };
+
+    timer = setTimeout(() => {
+      const error = new Error('Tiempo de espera agotado leyendo el cuerpo de la solicitud.');
+      error.status = 408;
+      fail(error);
+    }, timeoutMs);
+
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('error', onError);
+    req.on('aborted', onAborted);
+
+    // Si el cuerpo ya había terminado antes de registrar los listeners, 'end'
+    // no se volverá a emitir y la promesa quedaría colgada para siempre.
+    if (req.readableEnded) {
+      onEnd();
+    }
   });
 }
 

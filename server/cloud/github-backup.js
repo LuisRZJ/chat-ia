@@ -20,16 +20,28 @@ function encodeRepoPath(pathValue) {
 }
 
 async function githubRequest(config, endpoint, options = {}) {
-  const response = await fetch(`https://api.github.com${endpoint}`, {
-    method: options.method || 'GET',
-    headers: {
-      Authorization: `Bearer ${config.token}`,
-      Accept: 'application/vnd.github+json',
-      'X-GitHub-Api-Version': GITHUB_API_VERSION,
-      ...(options.body ? { 'Content-Type': 'application/json' } : {}),
-    },
-    ...(options.body ? { body: JSON.stringify(options.body) } : {}),
-  });
+  let response;
+  try {
+    response = await fetch(`https://api.github.com${endpoint}`, {
+      method: options.method || 'GET',
+      headers: {
+        Authorization: `Bearer ${config.token}`,
+        Accept: 'application/vnd.github+json',
+        'X-GitHub-Api-Version': GITHUB_API_VERSION,
+        ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+      },
+      ...(options.body ? { body: JSON.stringify(options.body) } : {}),
+      // Sin límite, una red lenta puede dejar la petición colgada minutos.
+      signal: AbortSignal.timeout(15000),
+    });
+  } catch (error) {
+    if (error && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
+      const timeoutError = new Error('GitHub no respondio a tiempo. Intentalo de nuevo.');
+      timeoutError.status = 504;
+      throw timeoutError;
+    }
+    throw error;
+  }
 
   const contentType = response.headers.get('content-type') || '';
   const payload = contentType.includes('application/json')

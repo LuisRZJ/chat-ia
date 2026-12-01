@@ -1,21 +1,59 @@
 // ======================================
 // CONFIGURACIÓN DE API
 // ======================================
-// La clave se extrae de LocalStorage por temas de seguridad per-user
-let OPENROUTER_API_KEY = localStorage.getItem('axiom_api_key') || "";
+const CHAT_API_URL = '/api/chat';
+localStorage.removeItem('axiom_api_key');
 // Modelos soportados:
 // - "mistralai/mistral-small-24b-instruct-2501"
 // - "liquid/lfm-2-24b-a2b"
 const DEFAULT_MODEL_FALLBACK = "mistralai/mistral-small-24b-instruct-2501";
 const CUSTOM_MODEL_STORAGE_KEY = 'axiom_custom_model';
-const BACKUP_STORAGE_KEYS = ['axiom_api_key', 'axiom_model', 'axiom_custom_model', 'axiom_theme', 'axiom_chats', 'axiom_projects'];
+// Niveles de razonamiento (OpenRouter: reasoning.effort). 'default' = no enviar el parámetro.
+const REASONING_LEVELS = ['default', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+let pendingReasoningEffort = 'default';
+// Herramienta de búsqueda web (function calling real vía OpenRouter).
+// La IA decide de forma proactiva cuándo invocarla (tool_choice: auto).
+const WEB_SEARCH_TOOLS = [{
+  type: 'function',
+  function: {
+    name: 'web_search',
+    description: 'Busca información actualizada en la web (noticias, precios, datos, hechos recientes). Úsala siempre que la respuesta dependa de información externa o actual que no esté en tu conocimiento. Devuelve fuentes con URL: cítalas en tu respuesta con enlaces Markdown.',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Consulta de búsqueda breve y precisa, en el idioma del usuario.' },
+        max_results: { type: 'integer', description: 'Número de resultados (1-8). Por defecto 5.', minimum: 1, maximum: 8 },
+      },
+      required: ['query'],
+    },
+  },
+}];
+const MAX_TOOL_ITERATIONS = 3;
+// Contexto extendido: texto permanente del usuario que se envía COMPLETO en
+// cada petición (fuera de la ventana recortable del historial). Solo texto.
+// Máximo fijo y no alterable por el usuario (definido en código).
+const EXTENDED_CONTEXT_STORAGE_KEY = 'axiom_extended_context';
+const EXTENDED_CONTEXT_FIXED_MAX = 4000;
+
+function getExtendedContextMax() {
+  return EXTENDED_CONTEXT_FIXED_MAX;
+}
+
+function getExtendedContext() {
+  const raw = localStorage.getItem(EXTENDED_CONTEXT_STORAGE_KEY) || '';
+  return raw.slice(0, getExtendedContextMax());
+}
+
+const BACKUP_STORAGE_KEYS = ['axiom_model', 'axiom_custom_model', 'axiom_theme', 'axiom_chats', 'axiom_projects', 'axiom_user_models', 'axiom_extended_context', 'axiom_extended_context_max'];
 const BACKUP_STORAGE_DEFAULTS = {
-  axiom_api_key: '',
   axiom_model: '',
   axiom_custom_model: '',
   axiom_theme: 'auto',
   axiom_chats: '[]',
   axiom_projects: '[]',
+  axiom_user_models: '[]',
+  axiom_extended_context: '',
+  axiom_extended_context_max: '4000',
 };
 const CLOUD_LOCAL_MODIFIED_AT_KEY = 'axiom_local_modified_at';
 const CLOUD_LAST_REMOTE_MODIFIED_AT_KEY = 'axiom_cloud_last_remote_modified_at';
@@ -28,7 +66,6 @@ let currentTheme = localStorage.getItem('axiom_theme') || 'auto';
 // GESTIÓN DE TEMA (CLARO / OSCURO / AUTO)
 // ======================================
 function applyTheme(pref) {
-  currentTheme = pref;
   if (pref === 'auto') {
     const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
     document.documentElement.setAttribute('data-theme', prefersDark ? 'dark' : 'light');
@@ -48,6 +85,58 @@ window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () 
 // ======================================
 // MOTOR DE RENDERIZADO MARKDOWN LOCAL
 // ======================================
+// Sanitiza un SVG generado por la IA antes de mostrarlo inline: elimina
+// scripts, handlers de eventos y referencias peligrosas (XSS vía SVG).
+function sanitizeSvgMarkup(rawSvg) {
+  try {
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(rawSvg, 'image/svg+xml');
+    const svgEl = doc.querySelector('svg');
+    if (!svgEl) return null;
+
+    const dangerousTags = ['script', 'foreignObject', 'iframe', 'embed', 'object', 'audio', 'video', 'link', 'meta'];
+    dangerousTags.forEach((tag) => {
+      doc.querySelectorAll(tag).forEach((el) => el.remove());
+    });
+
+    const allElements = svgEl.querySelectorAll('*');
+    allElements.forEach((el) => {
+      Array.from(el.attributes).forEach((attr) => {
+        const name = attr.name.toLowerCase();
+        const value = String(attr.value || '').trim().toLowerCase();
+        if (name.startsWith('on')) {
+          el.removeAttribute(attr.name);
+          return;
+        }
+        if (name === 'href' || name === 'xlink:href' || name === 'src') {
+          const allowed = value.startsWith('#')
+            || value.startsWith('http://')
+            || value.startsWith('https://')
+            || value.startsWith('data:image/');
+          if (!allowed) el.removeAttribute(attr.name);
+        }
+      });
+      if (el.tagName && el.tagName.toLowerCase() === 'style') {
+        const cleaned = el.textContent
+          .replace(/@import[^;]+;/gi, '')
+          .replace(/url\s*\([^)]*\)/gi, '')
+          .replace(/expression\s*\([^)]*\)/gi, '')
+          .replace(/javascript:[^;}]*/gi, '');
+        el.textContent = cleaned;
+      }
+    });
+
+    // El propio <svg> raíz también puede traer handlers.
+    Array.from(svgEl.attributes).forEach((attr) => {
+      if (attr.name.toLowerCase().startsWith('on')) svgEl.removeAttribute(attr.name);
+    });
+
+    return new XMLSerializer().serializeToString(svgEl);
+  } catch {
+    return null;
+  }
+}
+
 function renderLocalMarkdown(text) {
   if (!text) return '';
 
@@ -68,16 +157,33 @@ function renderLocalMarkdown(text) {
     const isHtml = language.toLowerCase() === 'html' || language.toLowerCase() === 'html5';
     const executeBtnHtml = isHtml ? `<button class="copy-btn run-code-action" data-raw="${encodeURIComponent(code)}" style="margin-right: 12px; color: var(--amber);">Ejecutar</button>` : '';
 
+    // Canvas: vista previa visual automática (sanitizada) + código.
+    const isSvg = language.toLowerCase() === 'svg';
+    let svgToggleBtnHtml = '';
+    let svgPreviewHtml = '';
+    let svgCodeClass = '';
+    if (isSvg) {
+      const rawSvg = code.replace(/&lt;/g, '<').replace(/&gt;/g, '>');
+      const sanitizedSvg = sanitizeSvgMarkup(rawSvg);
+      if (sanitizedSvg) {
+        svgToggleBtnHtml = `<button class="copy-btn svg-toggle-btn" style="margin-right: 12px; color: var(--amber);">Ver código</button>`;
+        svgPreviewHtml = `<div class="svg-preview">${sanitizedSvg}</div>`;
+        svgCodeClass = ' class="svg-code" hidden';
+      }
+    }
+
     const blockHtml = `
-    <div class="code-block">
+    <div class="code-block${isSvg && svgToggleBtnHtml ? ' svg-block' : ''}">
       <div class="code-header">
         <span class="code-lang">${language}</span>
         <div class="code-actions">
           ${executeBtnHtml}
+          ${svgToggleBtnHtml}
           <button class="copy-btn copy-code-action">Copiar</button>
         </div>
       </div>
-      <pre><code>${code}</code></pre>
+      ${svgPreviewHtml}
+      <pre${svgCodeClass}><code>${code}</code></pre>
     </div>`;
     codeBlocks.push(blockHtml);
     return `__CODE_BLOCK_${blockIndex}__`;
@@ -182,7 +288,12 @@ let projects = JSON.parse(localStorage.getItem('axiom_projects')) || [];
 let currentChatId = null;
 let currentMessages = [];
 let isGenerating = false;
+let isCheckingChatAccess = false;
+let currentAbortController = null;
 let collapsedProjects = {}; // Track collapsed state per project ID
+// Proyecto destino para la próxima conversación creada (botón "+ Nueva
+// conversación" de la vista de proyecto). Se consume en sendMessage().
+let pendingProjectId = null;
 
 // ======================================
 // INICIALIZACIÓN
@@ -211,12 +322,13 @@ document.addEventListener("DOMContentLoaded", () => {
   renderEmptyState(false);
 
   // Escuchar eventos de componentes
-  document.addEventListener('axiom:new-chat', createNewChat);
+  document.addEventListener('axiom:new-chat', () => createNewChat());
   document.addEventListener('axiom:regenerate-message', handleRegenerate);
   document.addEventListener('axiom:edit-message', handleEditUserMessage);
   document.addEventListener('axiom:view-archived', renderArchivedView);
   document.addEventListener('axiom:export-chat', exportFullChat);
   document.addEventListener('axiom:open-settings', openSettingsModal);
+  document.addEventListener('axiom:set-reasoning', (e) => setActiveReasoningEffort(e.detail && e.detail.level));
   document.addEventListener('axiom:new-project', openNewProjectModal);
   
   setupSettingsModal();
@@ -395,6 +507,7 @@ function normalizeChatEntry(chat, fallbackId) {
     title: typeof base.title === 'string' && base.title.trim() ? base.title : 'Nueva conversación',
     date: typeof base.date === 'string' && base.date.trim() ? base.date : new Date().toISOString(),
     model: typeof base.model === 'string' ? base.model : '',
+    reasoningEffort: REASONING_LEVELS.includes(base.reasoningEffort) ? base.reasoningEffort : 'default',
     messages: normalizeMessageList(base.messages),
     isArchived: Boolean(base.isArchived),
     projectId: base.projectId !== null && base.projectId !== undefined && String(base.projectId).trim() !== ''
@@ -515,10 +628,12 @@ function mergeBackupDataSnapshots(localSnapshot, incomingSnapshot) {
   const mergedChats = mergeChatsForBackup(localData.axiom_chats, incomingData.axiom_chats, projectIdSet);
 
   return {
-    axiom_api_key: mergeScalarPreferLocal(localData.axiom_api_key, incomingData.axiom_api_key, ''),
     axiom_model: mergeScalarPreferLocal(localData.axiom_model, incomingData.axiom_model, ''),
     axiom_custom_model: mergeScalarPreferLocal(localData.axiom_custom_model, incomingData.axiom_custom_model, ''),
     axiom_theme: mergeScalarPreferLocal(localData.axiom_theme, incomingData.axiom_theme, 'auto'),
+    axiom_user_models: mergeScalarPreferLocal(localData.axiom_user_models, incomingData.axiom_user_models, '[]'),
+    axiom_extended_context: mergeScalarPreferLocal(localData.axiom_extended_context, incomingData.axiom_extended_context, ''),
+    axiom_extended_context_max: mergeScalarPreferLocal(localData.axiom_extended_context_max, incomingData.axiom_extended_context_max, '4000'),
     axiom_chats: JSON.stringify(mergedChats),
     axiom_projects: JSON.stringify(mergedProjects),
   };
@@ -557,38 +672,421 @@ function setCloudButtonEnabled(button, enabled) {
   button.style.cursor = enabled ? 'pointer' : 'not-allowed';
 }
 
-async function cloudRequest(path, options = {}) {
-  const response = await fetch(path, {
-    method: options.method || 'GET',
-    credentials: 'include',
-    headers: {
-      ...(options.body ? { 'Content-Type': 'application/json' } : {}),
-      ...(options.headers || {}),
-    },
-    ...(options.body ? { body: JSON.stringify(options.body) } : {}),
+// Copia texto al portapapeles con respaldo para contextos no seguros
+// (por ejemplo, si la vista previa se abre desde una IP de la red local).
+async function copyTextToClipboard(text) {
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Continúa con el método clásico.
+  }
+
+  try {
+    const area = document.createElement('textarea');
+    area.value = text;
+    area.setAttribute('readonly', '');
+    area.style.position = 'fixed';
+    area.style.top = '-1000px';
+    area.style.opacity = '0';
+    document.body.appendChild(area);
+    area.select();
+    const copied = document.execCommand('copy');
+    document.body.removeChild(area);
+    return copied;
+  } catch {
+    return false;
+  }
+}
+
+// ======================================
+// DIÁLOGOS PROPIOS (sustituyen a alert/confirm nativos)
+// ======================================
+// showAppDialog() devuelve una Promise<boolean>:
+//   - true  -> el usuario pulsó el botón principal (o cerró un aviso simple)
+//   - false -> el usuario pulsó Cancelar, Escape o hizo clic fuera
+// Los diálogos se encolan para que nunca se solapen entre sí.
+
+const APP_DIALOG_TONES = {
+  info:    { title: 'Aviso', accent: 'var(--amber)' },
+  success: { title: 'Operación completada', accent: '#7da564' },
+  warn:    { title: 'Atención', accent: '#d5a45d' },
+  error:   { title: 'Error', accent: '#d15555' },
+};
+
+const APP_DIALOG_ICONS = {
+  info: '<circle cx="12" cy="12" r="9"/><line x1="12" y1="10.5" x2="12" y2="16"/><line x1="12" y1="7.6" x2="12" y2="7.7"/>',
+  success: '<circle cx="12" cy="12" r="9"/><polyline points="8 12.2 11 15.2 16.2 9.6"/>',
+  warn: '<path d="M10.6 3.9 2.6 17.9a1.6 1.6 0 0 0 1.4 2.4h16a1.6 1.6 0 0 0 1.4-2.4l-8-14a1.6 1.6 0 0 0-2.8 0z"/><line x1="12" y1="9.5" x2="12" y2="13.5"/><line x1="12" y1="16.4" x2="12" y2="16.5"/>',
+  error: '<circle cx="12" cy="12" r="9"/><line x1="9.2" y1="9.2" x2="14.8" y2="14.8"/><line x1="14.8" y1="9.2" x2="9.2" y2="14.8"/>',
+};
+
+let appDialogActive = null;
+const appDialogQueue = [];
+
+function showAppDialog(options = {}) {
+  return new Promise((resolve) => {
+    appDialogQueue.push({ options, resolve });
+    processAppDialogQueue();
+  });
+}
+
+function appAlert(message, options = {}) {
+  return showAppDialog({ ...options, message, showCancel: false });
+}
+
+function appConfirm(message, options = {}) {
+  return showAppDialog({ ...options, message, showCancel: true });
+}
+
+function processAppDialogQueue() {
+  if (appDialogActive || appDialogQueue.length === 0) return;
+  appDialogActive = appDialogQueue.shift();
+  renderAppDialog(appDialogActive);
+}
+
+function closeAppDialog(result) {
+  const current = appDialogActive;
+  if (!current) return;
+
+  appDialogActive = null;
+  const overlay = document.getElementById('appDialogOverlay');
+  if (overlay) overlay.remove();
+  document.removeEventListener('keydown', handleAppDialogKeydown, true);
+  if (current.restoreFocusTo && document.contains(current.restoreFocusTo)) {
+    try { current.restoreFocusTo.focus({ preventScroll: true }); } catch { /* sin foco previo */ }
+  }
+  current.resolve(result);
+  processAppDialogQueue();
+}
+
+function handleAppDialogKeydown(event) {
+  if (!appDialogActive) return;
+  if (event.key !== 'Escape') return;
+  // Evita que el Escape llegue también al modal de ajustes u otros listeners.
+  event.stopImmediatePropagation();
+  event.preventDefault();
+  closeAppDialog(Boolean(appDialogActive.options && appDialogActive.options.showCancel) ? false : true);
+}
+
+function renderAppDialog({ options, resolve }) {
+  const tone = APP_DIALOG_TONES[options.tone] ? options.tone : 'info';
+  const toneConfig = APP_DIALOG_TONES[tone];
+  const title = options.title || toneConfig.title;
+  const showCancel = Boolean(options.showCancel);
+  const danger = Boolean(options.danger);
+
+  const overlay = document.createElement('div');
+  overlay.id = 'appDialogOverlay';
+  overlay.className = 'app-dialog-overlay';
+  overlay.setAttribute('role', 'dialog');
+  overlay.setAttribute('aria-modal', 'true');
+  overlay.setAttribute('aria-labelledby', 'appDialogTitle');
+  overlay.setAttribute('aria-describedby', 'appDialogMessage');
+
+  const card = document.createElement('div');
+  card.className = `app-dialog tone-${tone}`;
+
+  const icon = document.createElement('div');
+  icon.className = 'app-dialog-icon';
+  icon.innerHTML = `<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${APP_DIALOG_ICONS[tone]}</svg>`;
+
+  const titleEl = document.createElement('h3');
+  titleEl.className = 'app-dialog-title';
+  titleEl.id = 'appDialogTitle';
+  titleEl.textContent = title;
+
+  const messageEl = document.createElement('p');
+  messageEl.className = 'app-dialog-message';
+  messageEl.id = 'appDialogMessage';
+  messageEl.textContent = String(options.message ?? '');
+  // white-space: pre-line respeta los \n de los mensajes multi-línea.
+
+  const actions = document.createElement('div');
+  actions.className = 'app-dialog-actions';
+
+  const resolveSafe = resolve;
+  if (showCancel) {
+    const cancelBtn = document.createElement('button');
+    cancelBtn.type = 'button';
+    cancelBtn.className = 'app-dialog-btn is-cancel';
+    cancelBtn.textContent = options.cancelLabel || 'Cancelar';
+    cancelBtn.onclick = () => closeAppDialog(false);
+    actions.appendChild(cancelBtn);
+  }
+
+  const confirmBtn = document.createElement('button');
+  confirmBtn.type = 'button';
+  confirmBtn.className = `app-dialog-btn is-confirm${danger ? ' is-danger' : ''}`;
+  confirmBtn.textContent = options.confirmLabel || (showCancel ? 'Confirmar' : 'Aceptar');
+  confirmBtn.onclick = () => closeAppDialog(true);
+  actions.appendChild(confirmBtn);
+
+  card.append(icon, titleEl, messageEl, actions);
+  overlay.appendChild(card);
+
+  const current = appDialogActive;
+  current.restoreFocusTo = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+
+  // Clic fuera: en confirmaciones equivale a Cancelar; en avisos, a Aceptar.
+  overlay.addEventListener('mousedown', (event) => {
+    if (event.target !== overlay) return;
+    closeAppDialog(showCancel ? false : true);
   });
 
-  let payload = null;
+  document.addEventListener('keydown', handleAppDialogKeydown, true);
+  document.body.appendChild(overlay);
+  setTimeout(() => { try { confirmBtn.focus({ preventScroll: true }); } catch { /* noop */ } }, 30);
+}
+
+// --- Catálogo de modelos de OpenRouter (autocompletado del modelo personalizado) ---
+// GET /api/v1/models es público y gratuito: consultarlo no consume créditos.
+const OPENROUTER_MODELS_URL = 'https://openrouter.ai/api/v1/models';
+const OPENROUTER_MODELS_CACHE_KEY = 'axiom_openrouter_models_cache_v2';
+const OPENROUTER_MODELS_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const OPENROUTER_MODELS_TIMEOUT_MS = 12000;
+
+let openRouterModelsCache = null;
+let openRouterModelsRequest = null;
+
+function normalizeOpenRouterModel(model) {
+  if (!model || typeof model.id !== 'string' || !model.id.trim()) return null;
+  const pricing = model.pricing || {};
+  const prompt = Number(pricing.prompt);
+  const completion = Number(pricing.completion);
+  const supportedParams = Array.isArray(model.supported_parameters)
+    ? model.supported_parameters.map((p) => String(p).toLowerCase())
+    : null;
+  // true = soporta razonamiento, false = no lo soporta, null = desconocido
+  const supportsReasoning = supportedParams
+    ? (supportedParams.includes('reasoning')
+      || supportedParams.includes('reasoning_effort')
+      || supportedParams.includes('include_reasoning'))
+    : null;
+  return {
+    id: model.id,
+    name: typeof model.name === 'string' && model.name.trim() ? model.name : model.id,
+    context: Number(model.context_length) || 0,
+    prompt: Number.isFinite(prompt) ? prompt : null,
+    completion: Number.isFinite(completion) ? completion : null,
+    supportsReasoning,
+  };
+}
+
+function readOpenRouterModelsCache() {
+  if (openRouterModelsCache) return openRouterModelsCache;
   try {
-    payload = await response.json();
+    const raw = localStorage.getItem(OPENROUTER_MODELS_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || !Array.isArray(parsed.models) || !parsed.models.length) return null;
+    openRouterModelsCache = parsed.models;
+    return openRouterModelsCache;
   } catch {
-    payload = null;
+    return null;
+  }
+}
+
+function isOpenRouterModelsCacheStale() {
+  try {
+    const raw = localStorage.getItem(OPENROUTER_MODELS_CACHE_KEY);
+    if (!raw) return true;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed.storedAt !== 'number') return true;
+    return (Date.now() - parsed.storedAt) > OPENROUTER_MODELS_CACHE_TTL_MS;
+  } catch {
+    return true;
+  }
+}
+
+async function fetchOpenRouterModels(force = false) {
+  if (!force) {
+    const cached = readOpenRouterModelsCache();
+    if (cached && !isOpenRouterModelsCacheStale()) return cached;
   }
 
-  if (!response.ok) {
-    const message = payload && payload.error
-      ? payload.error
-      : `Error HTTP ${response.status}`;
-    const error = new Error(message);
-    error.status = response.status;
+  if (openRouterModelsRequest) return openRouterModelsRequest;
+
+  openRouterModelsRequest = (async () => {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), OPENROUTER_MODELS_TIMEOUT_MS);
+
+    try {
+      const response = await fetch(OPENROUTER_MODELS_URL, {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+        signal: controller.signal,
+      });
+
+      if (!response.ok) {
+        throw new Error(`Error HTTP ${response.status}`);
+      }
+
+      const payload = await response.json();
+      const models = (Array.isArray(payload && payload.data) ? payload.data : [])
+        .map(normalizeOpenRouterModel)
+        .filter(Boolean);
+
+      if (!models.length) {
+        throw new Error('El catálogo de OpenRouter llegó vacío.');
+      }
+
+      openRouterModelsCache = models;
+
+      try {
+        localStorage.setItem(OPENROUTER_MODELS_CACHE_KEY, JSON.stringify({ storedAt: Date.now(), models }));
+      } catch {
+        // Sin caché persistente: se mantiene en memoria durante la sesión.
+      }
+
+      return models;
+    } catch (error) {
+      if (error && error.name === 'AbortError') {
+        throw new Error('OpenRouter tardó demasiado en responder.');
+      }
+      if (error instanceof TypeError) {
+        throw new Error('No se pudo conectar con OpenRouter. Revisa tu conexión.');
+      }
+      throw error;
+    } finally {
+      clearTimeout(timeoutId);
+      openRouterModelsRequest = null;
+    }
+  })();
+
+  return openRouterModelsRequest;
+}
+
+// Filtra y ordena por relevancia: ID exacta, luego prefijo de ID, luego nombre.
+function filterOpenRouterModels(models, query, limit = 60) {
+  const normalized = String(query || '').trim().toLowerCase();
+  const tokens = normalized.split(/\s+/).filter(Boolean);
+  const scored = [];
+
+  models.forEach((model) => {
+    const id = model.id.toLowerCase();
+    const name = model.name.toLowerCase();
+
+    if (tokens.length && !tokens.every(token => id.includes(token) || name.includes(token))) {
+      return;
+    }
+
+    let score = 0;
+    if (normalized) {
+      if (id === normalized) score += 100;
+      else if (id.startsWith(normalized)) score += 60;
+      else if (id.includes(normalized)) score += 30;
+
+      if (name.startsWith(normalized)) score += 20;
+      else if (name.includes(normalized)) score += 5;
+
+      if (id.includes(`/${normalized}`)) score += 10;
+    }
+
+    scored.push({ model, score });
+  });
+
+  scored.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    return a.model.id.localeCompare(b.model.id);
+  });
+
+  return {
+    total: scored.length,
+    items: scored.slice(0, limit).map(entry => entry.model),
+  };
+}
+
+
+async function cloudRequest(path, options = {}) {
+  // Sin este límite, si el servidor no responde la promesa nunca se resuelve
+  // y los botones del modal se quedan bloqueados para siempre.
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 20000);
+
+  try {
+    const response = await fetch(path, {
+      method: options.method || 'GET',
+      credentials: 'include',
+      signal: controller.signal,
+      headers: {
+        ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+        ...(options.headers || {}),
+      },
+      ...(options.body ? { body: JSON.stringify(options.body) } : {}),
+    });
+
+    let payload = null;
+    try {
+      payload = await response.json();
+    } catch {
+      payload = null;
+    }
+
+    if (!response.ok) {
+      const message = payload && payload.error
+        ? payload.error
+        : `Error HTTP ${response.status}`;
+      const error = new Error(message);
+      error.status = response.status;
+      throw error;
+    }
+
+    return payload || {};
+  } catch (error) {
+    if (error && error.name === 'AbortError') {
+      throw new Error('El servidor cloud tardó demasiado en responder. Comprueba que el servidor de vista previa siga activo e inténtalo de nuevo.');
+    }
     throw error;
+  } finally {
+    clearTimeout(timeoutId);
   }
-
-  return payload || {};
 }
 
 async function getCloudStatus() {
   return cloudRequest('/api/cloud/status');
+}
+
+async function ensureChatAccess() {
+  if (isCheckingChatAccess) return false;
+  isCheckingChatAccess = true;
+  try {
+    const status = await cloudRequest(CHAT_API_URL);
+    if (status.success !== true) throw new Error('El servidor no confirmó el acceso al chat.');
+    return true;
+  } catch (error) {
+    await appAlert(error.message, { tone: error.status === 401 ? 'warn' : 'error' });
+    if (error.status === 401) {
+      openSettingsModal();
+      document.getElementById('settingsCloudPasswordInput')?.focus();
+    }
+    return false;
+  } finally {
+    isCheckingChatAccess = false;
+  }
+}
+
+async function requestChatCompletion(body, signal) {
+  const response = await fetch(CHAT_API_URL, {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+    signal,
+  });
+  if (!response.ok) {
+    const data = await response.json().catch(() => null);
+    const serverMessage = typeof data?.error === 'string' ? data.error : '';
+    const message = response.status === 413
+      ? 'La solicitud es demasiado grande. Reduce el tamaño de los adjuntos o prueba en una conversación nueva.'
+      : serverMessage || `Error HTTP ${response.status} al contactar al modelo.`;
+    const error = new Error(message);
+    error.status = response.status;
+    throw error;
+  }
+  return response;
 }
 
 async function unlockCloudSession(password) {
@@ -618,7 +1116,10 @@ async function restoreDataFromCloudAndReload(options = {}) {
   const { skipConfirm = false, silentSuccess = false } = options;
 
   if (!skipConfirm) {
-    const confirmed = window.confirm('Esta accion fusionara tus datos locales con el respaldo remoto para conservar informacion de ambos lados. ¿Deseas continuar?');
+    const confirmed = await appConfirm(
+      'Esta acción fusionará tus datos locales con el respaldo remoto para conservar la información de ambos lados. ¿Deseas continuar?',
+      { title: 'Restaurar desde la nube', tone: 'warn', confirmLabel: 'Fusionar y restaurar' }
+    );
     if (!confirmed) return false;
   }
 
@@ -635,7 +1136,7 @@ async function restoreDataFromCloudAndReload(options = {}) {
   markLocalDataModified();
 
   if (!silentSuccess) {
-    alert(`Fusion completada: ${mergeCounts.chats} conversaciones y ${mergeCounts.projects} proyectos disponibles.`);
+    await appAlert(`Fusión completada: ${mergeCounts.chats} conversaciones y ${mergeCounts.projects} proyectos disponibles.`, { tone: 'success' });
   }
 
   location.reload();
@@ -698,7 +1199,7 @@ function showCloudFreshnessDecisionModal(statusPayload) {
       try {
         await restoreDataFromCloudAndReload({ skipConfirm: true, silentSuccess: true });
       } catch (error) {
-        alert(`No se pudo restaurar el respaldo remoto: ${error.message}`);
+        await appAlert(`No se pudo restaurar el respaldo remoto: ${error.message}`, { tone: 'error' });
         setCloudButtonEnabled(keepLocalBtn, true);
         setCloudButtonEnabled(restoreBtn, true);
         restoreBtn.innerText = 'Restaurar';
@@ -756,10 +1257,210 @@ function updateTopbarModel(modelId) {
   }
 }
 
-function createNewChat() {
+function normalizeReasoningEffort(level) {
+  return REASONING_LEVELS.includes(level) ? level : 'default';
+}
+
+function getActiveChat() {
+  if (!currentChatId) return null;
+  return chatHistory.find(c => c.id === currentChatId) || null;
+}
+
+function getActiveReasoningEffort() {
+  const chat = getActiveChat();
+  return normalizeReasoningEffort(chat ? chat.reasoningEffort : pendingReasoningEffort);
+}
+
+function updateTopbarReasoning(level) {
+  const topbarEl = document.querySelector('chat-topbar');
+  if (topbarEl && typeof topbarEl.setReasoning === 'function') {
+    topbarEl.setReasoning(normalizeReasoningEffort(level));
+  }
+}
+
+// Habilita/deshabilita el selector de razonamiento según las capacidades
+// reales del modelo activo (catálogo OpenRouter: supported_parameters).
+// Si el modelo no aparece en el catálogo (p. ej. modelos personalizados),
+// se mantiene habilitado porque su soporte es desconocido.
+async function refreshReasoningSupportForActiveModel() {
+  const chat = getActiveChat();
+  const modelId = chat ? (chat.model || defaultGlobalModel) : defaultGlobalModel;
+
+  let found = null;
+  const cached = readOpenRouterModelsCache();
+  if (cached) found = cached.find((m) => m.id === modelId) || null;
+  if (!found) {
+    try {
+      const models = await fetchOpenRouterModels();
+      found = models.find((m) => m.id === modelId) || null;
+    } catch {
+      found = null;
+    }
+  }
+
+  // Ignorar resultados obsoletos si el usuario cambió de chat/modelo mientras tanto.
+  const currentChat = getActiveChat();
+  const currentModelId = currentChat ? (currentChat.model || defaultGlobalModel) : defaultGlobalModel;
+  if (currentModelId !== modelId) return;
+
+  const supported = found ? found.supportsReasoning : null;
+  const topbarEl = document.querySelector('chat-topbar');
+  if (topbarEl && typeof topbarEl.setReasoningSupport === 'function') {
+    topbarEl.setReasoningSupport(supported);
+  }
+}
+
+function setActiveReasoningEffort(level) {
+  const normalized = normalizeReasoningEffort(level);
+  const chat = getActiveChat();
+  if (chat) {
+    if (chat.isArchived) return;
+    chat.reasoningEffort = normalized;
+    saveState();
+  } else {
+    pendingReasoningEffort = normalized;
+  }
+  updateTopbarReasoning(normalized);
+}
+
+// ======================================
+// INDICADOR GLOBAL DE TOKENS / COSTE
+// Suma el `usage` real reportado por OpenRouter en cada respuesta de la
+// conversación actual. El coste se valida contra el catálogo público
+// GET /api/v1/models (pricing.prompt / pricing.completion por token).
+// ======================================
+function formatUsdValue(n) {
+  return `$${(Number(n) || 0).toFixed(4)}`;
+}
+
+function getCachedModelPricing(modelId) {
+  try {
+    const models = readOpenRouterModelsCache();
+    if (!models) return { prompt: null, completion: null };
+    const found = models.find((m) => m.id === modelId);
+    if (!found) return { prompt: null, completion: null };
+    return { prompt: found.prompt, completion: found.completion };
+  } catch {
+    return { prompt: null, completion: null };
+  }
+}
+
+function buildUsageRecord(rawUsage, pricing) {
+  if (!rawUsage || typeof rawUsage !== 'object') return null;
+
+  const promptTokens = Number(rawUsage.prompt_tokens) || 0;
+  const completionTokens = Number(rawUsage.completion_tokens) || 0;
+  const totalTokens = Number(rawUsage.total_tokens) || (promptTokens + completionTokens);
+  const reasoningTokens = Number(rawUsage.completion_tokens_details && rawUsage.completion_tokens_details.reasoning_tokens) || 0;
+  const cachedTokens = Number(rawUsage.prompt_tokens_details && rawUsage.prompt_tokens_details.cached_tokens) || 0;
+
+  const costDetails = rawUsage.cost_details || {};
+  let promptCost = costDetails.upstream_inference_prompt_cost ?? costDetails.upstream_inference_input_cost;
+  let completionCost = costDetails.upstream_inference_completions_cost ?? costDetails.upstream_inference_output_cost;
+
+  if ((promptCost === null || promptCost === undefined) && pricing && pricing.prompt != null) {
+    promptCost = promptTokens * pricing.prompt;
+  }
+  if ((completionCost === null || completionCost === undefined) && pricing && pricing.completion != null) {
+    completionCost = completionTokens * pricing.completion;
+  }
+
+  promptCost = Number(promptCost) || 0;
+  completionCost = Number(completionCost) || 0;
+
+  let cost = Number(rawUsage.cost);
+  if (!Number.isFinite(cost)) cost = promptCost + completionCost;
+
+  // Ajustar el desglose para que sume exactamente el coste real reportado.
+  const splitSum = promptCost + completionCost;
+  if (splitSum > 0 && cost > 0 && Math.abs(splitSum - cost) > 0.0000001) {
+    const factor = cost / splitSum;
+    promptCost *= factor;
+    completionCost *= factor;
+  }
+
+  const priced = Boolean(
+    (pricing && (pricing.prompt != null || pricing.completion != null))
+    || costDetails.upstream_inference_prompt_cost != null
+    || costDetails.upstream_inference_completions_cost != null
+    || costDetails.upstream_inference_input_cost != null
+    || costDetails.upstream_inference_output_cost != null
+  );
+
+  return {
+    promptTokens,
+    completionTokens,
+    totalTokens,
+    reasoningTokens,
+    cachedTokens,
+    promptCost,
+    completionCost,
+    cost,
+    priced,
+  };
+}
+
+function computeConversationUsage(messages) {
+  const totals = {
+    promptTokens: 0,
+    completionTokens: 0,
+    reasoningTokens: 0,
+    cachedTokens: 0,
+    totalTokens: 0,
+    promptCost: 0,
+    completionCost: 0,
+    cost: 0,
+    apiCalls: 0,
+    durationMs: 0,
+    tokPerSec: 0,
+    repliesWithUsage: 0,
+    pricedReplies: 0,
+  };
+
+  (messages || []).forEach((msg) => {
+    const usage = msg && msg.usage;
+    if (!usage) return;
+    totals.promptTokens += Number(usage.promptTokens) || 0;
+    totals.completionTokens += Number(usage.completionTokens) || 0;
+    totals.reasoningTokens += Number(usage.reasoningTokens) || 0;
+    totals.cachedTokens += Number(usage.cachedTokens) || 0;
+    totals.promptCost += Number(usage.promptCost) || 0;
+    totals.completionCost += Number(usage.completionCost) || 0;
+    totals.cost += Number(usage.cost) || 0;
+    totals.apiCalls += Number(usage.apiCalls) || 1;
+    totals.durationMs += Number(usage.durationMs) || 0;
+    totals.repliesWithUsage += 1;
+    if (usage.priced) totals.pricedReplies += 1;
+  });
+
+  totals.totalTokens = totals.promptTokens + totals.completionTokens;
+  totals.tokPerSec = totals.durationMs > 0 && totals.completionTokens > 0
+    ? totals.completionTokens / (totals.durationMs / 1000)
+    : 0;
+  return totals;
+}
+
+function updateTopbarUsage() {
+  const totals = computeConversationUsage(currentMessages);
+  const topbarEl = document.querySelector('chat-topbar');
+  if (topbarEl && typeof topbarEl.setUsage === 'function') {
+    topbarEl.setUsage(totals);
+  }
+}
+
+function createNewChat(options = {}) {
   if (isGenerating) return;
   closeMobileMenu();
-  
+
+  // El botón del panel lateral no tiene contexto de proyecto: si venimos de la
+  // vista de un proyecto, hay que limpiar la selección para que la tarjeta no
+  // quede marcada como activa (la conversación nueva no pertenece al proyecto).
+  // El botón interno de la vista de proyecto sí pasa su id: la tarjeta sigue
+  // marcada y la próxima conversación se crea dentro de ese proyecto.
+  const contextProjectId = options && options.projectId ? options.projectId : null;
+  currentProjectViewId = contextProjectId;
+  pendingProjectId = contextProjectId;
+
   // En fase Fantasma, 'Nueva Conversación' no instancía inmediatamente el objeto de la base datos
   // Simplemente renderiza la pantalla de bienvenida CTA pero ENCIENDE el input
   renderEmptyState(true);
@@ -769,6 +1470,7 @@ function loadChat(id) {
   if (isGenerating) return;
   closeMobileMenu();
   currentProjectViewId = null; // Salir de la vista de proyecto si estamos en ella
+  pendingProjectId = null; // Abrir otra conversación descarta el proyecto pendiente
   
   // Reactivamos la caja de texto visualmente si estaba apagada
   const inputEl = document.querySelector('chat-input');
@@ -788,6 +1490,8 @@ function loadChat(id) {
     renderCurrentChat(chat.isArchived); // Pasamos modo estricto
     
     updateTopbarModel(chat.model || defaultGlobalModel);
+    updateTopbarReasoning(chat.reasoningEffort || 'default');
+    refreshReasoningSupportForActiveModel();
     
     if (chat.isArchived) {
       if (inputEl) inputEl.style.display = 'none';
@@ -824,9 +1528,7 @@ function updateCurrentChat() {
         if (temporalTitleNode) temporalTitleNode.innerText = provisional_title;
         
         // Lanzar generador IA en el fondo
-        if (OPENROUTER_API_KEY && OPENROUTER_API_KEY !== "TU_CLAVE_AQUI") {
-          generateAITitle(currentChatId, firstMsg.content);
-        }
+        generateAITitle(currentChatId, firstMsg.content);
       }
     }
   }
@@ -844,47 +1546,32 @@ async function generateAITitle(chatId, content) {
   }
 
   try {
-    const response = await fetch("https://openrouter.ai/api/v1/chat/completions", {
-      method: "POST",
-      headers: {
-        "Authorization": `Bearer ${OPENROUTER_API_KEY}`,
-        "HTTP-Referer": window.location.href,
-        "X-OpenRouter-Title": "AXIOM Intelligence",
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify({
-        model: chatHistory[chatHistory.findIndex(c => c.id === chatId)]?.model || defaultGlobalModel,
-        messages: [
-          { role: "user", content: "INSTRUCCIÓN DE SISTEMA: Genera un título corto (máximo 4 palabras) que describa la intención o tema de este mensaje. No uses comillas, puntos finales ni explicaciones. Solo el título.\n\nMENSAJE:\n" + content }
-        ]
-      })
+    const response = await requestChatCompletion({
+      model: chatHistory[chatHistory.findIndex(c => c.id === chatId)]?.model || defaultGlobalModel,
+      messages: [
+        { role: "user", content: "INSTRUCCIÓN DE SISTEMA: Genera un título corto (máximo 4 palabras) que describa la intención o tema de este mensaje. No uses comillas, puntos finales ni explicaciones. Solo el título.\n\nMENSAJE:\n" + content }
+      ]
     });
     
-    if (response.ok) {
-      const data = await response.json();
-      
-      if (!data.choices || !data.choices[0]) {
-        throw new Error(data.error ? data.error.message : "El servidor remoto generó una respuesta vacía o con formato incompatible.");
-      }
-      
-      let title = data.choices[0].message.content.trim();
-      title = title.replace(/^["']|["']$/g, ''); // Limpiar comillas iniciales o finales
-      
-      const chatIndex = chatHistory.findIndex(c => c.id === chatId);
-      if (chatIndex !== -1) {
-        chatHistory[chatIndex].title = title;
-        saveState(); // Refresca automáticamente la UI lateral
-        
-        // Actualizar interfaz interior dinámicamente si estás en ESE chat activamente
-        if (currentChatId === chatId) {
-          const internalTitle = document.getElementById('chatInternalTitle');
-          if (internalTitle) {
-            internalTitle.innerText = title;
-          } else {
-            // Fallback render absoluto si el DOM fue interrumpido
-            renderCurrentChat();
-          }
-        }
+    const data = await response.json();
+    const generated = data.choices?.[0]?.message?.content;
+    if (typeof generated !== 'string' || !generated.trim()) {
+      throw new Error(data.error?.message || 'OpenRouter devolvió un título vacío.');
+    }
+
+    const chat = chatHistory.find(c => c.id === chatId);
+    if (!chat) return;
+
+    const title = generated.trim().replace(/^["']|["']$/g, '');
+    chat.title = title;
+    saveState();
+
+    if (currentChatId === chatId) {
+      const internalTitle = document.getElementById('chatInternalTitle');
+      if (internalTitle) {
+        internalTitle.innerText = title;
+      } else {
+        renderCurrentChat();
       }
     }
   } catch (e) {
@@ -892,37 +1579,61 @@ async function generateAITitle(chatId, content) {
   }
 }
 
-function deleteChat(id) {
+async function deleteChat(id) {
   if (currentChatId === id && isGenerating) return;
 
+  const chat = chatHistory.find(c => c.id === id);
+  const confirmed = await appConfirm(
+    `¿Eliminar la conversación "${chat && chat.title ? chat.title : 'Sin título'}"?\n\nEsta acción no se puede deshacer.`,
+    { tone: 'warn', danger: true, title: 'Eliminar conversación', confirmLabel: 'Eliminar', cancelLabel: 'Cancelar' }
+  );
+  if (!confirmed) return;
+
+  const deletingActiveChat = currentChatId === id;
+
   chatHistory = chatHistory.filter(c => c.id !== id);
+
+  if (deletingActiveChat) {
+    currentChatId = null;
+    currentMessages = [];
+  }
+
   saveState();
-  
-  if (currentChatId === id) {
-    const unarchived = chatHistory.filter(c => !c.isArchived);
-    if (unarchived.length > 0) {
-      loadChat(unarchived[0].id);
-    } else {
-      renderEmptyState(false);
-    }
+
+  if (deletingActiveChat) {
+    // Al borrar la conversación abierta se vuelve a la pantalla de inicio:
+    // saltar automáticamente a otra conversación daba un contexto equivocado.
+    currentProjectViewId = null;
+    renderEmptyState(true);
   }
 }
 
-function archiveChat(id) {
+async function archiveChat(id) {
   const chat = chatHistory.find(c => c.id === id);
-  if (chat) {
-    chat.isArchived = true;
-    saveState();
-    
-    // Si te archivaste a ti mismo sin darte cuenta
-    if (currentChatId === id) {
-      const activeChats = chatHistory.filter(c => !c.isArchived);
-      if (activeChats.length > 0) {
-        loadChat(activeChats[0].id);
-      } else {
-        renderEmptyState(false);
-      }
-    }
+  if (!chat) return;
+
+  const confirmed = await appConfirm(
+    `¿Archivar la conversación "${chat.title}"?\n\nPodrás desarchivarla en cualquier momento desde el Archivo.`,
+    { tone: 'info', title: 'Archivar conversación', confirmLabel: 'Archivar', cancelLabel: 'Cancelar' }
+  );
+  if (!confirmed) return;
+
+  const archivingActiveChat = currentChatId === id;
+
+  chat.isArchived = true;
+
+  if (archivingActiveChat) {
+    currentChatId = null;
+    currentMessages = [];
+  }
+
+  saveState();
+
+  if (archivingActiveChat) {
+    // Igual que al borrar: si archivamos la conversación abierta se vuelve al
+    // inicio en lugar de abrir otra conversación por sorpresa.
+    currentProjectViewId = null;
+    renderEmptyState(true);
   }
 }
 
@@ -939,6 +1650,7 @@ function renderArchivedView() {
   closeMobileMenu();
   currentChatId = null; // deselect active list style
   currentMessages = [];
+  pendingProjectId = null; // ver archivados descarta el proyecto pendiente
   
   toggleExportButton(false);
   
@@ -1068,6 +1780,9 @@ function renderEmptyState(showInput = false) {
   }
 
   updateTopbarModel(defaultGlobalModel);
+  updateTopbarReasoning(pendingReasoningEffort);
+  refreshReasoningSupportForActiveModel();
+  updateTopbarUsage();
   renderHistoryList(); // Refresca y quita cualquier clase "active" de la lista
 }
 
@@ -1104,6 +1819,7 @@ function deleteProject(projectId) {
     }
   });
   projects = projects.filter(p => p.id !== projectId);
+  if (pendingProjectId === projectId) pendingProjectId = null;
   saveState();
 }
 
@@ -1368,17 +2084,12 @@ function showConfirmModal(projectName, chatsCount, onConfirm) {
 // ======================================
 
 function exportAllData() {
+  // Fuente única de verdad: mismo snapshot que se respalda en la nube,
+  // para que el archivo manual nunca omita claves (modelos, contexto...).
   const payload = {
-    version: 1,
+    version: 2,
     exported_at: new Date().toISOString(),
-    data: {
-      axiom_api_key:  localStorage.getItem('axiom_api_key')  ?? '',
-      axiom_model:    localStorage.getItem('axiom_model')    ?? '',
-      axiom_custom_model: localStorage.getItem(CUSTOM_MODEL_STORAGE_KEY) ?? '',
-      axiom_theme:    localStorage.getItem('axiom_theme')    ?? 'auto',
-      axiom_chats:    localStorage.getItem('axiom_chats')    ?? '[]',
-      axiom_projects: localStorage.getItem('axiom_projects') ?? '[]',
-    }
+    data: getBackupSnapshotFromLocalStorage(),
   };
 
   const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
@@ -1399,18 +2110,18 @@ function importAllData(event) {
   if (!file) return;
 
   const reader = new FileReader();
-  reader.onload = (e) => {
+  reader.onload = async (e) => {
     let parsed;
     try {
       parsed = JSON.parse(e.target.result);
     } catch {
-      alert('El archivo seleccionado no es un JSON válido.');
+      await appAlert('El archivo seleccionado no es un JSON válido.', { tone: 'error' });
       event.target.value = '';
       return;
     }
 
     if (!parsed || typeof parsed.data !== 'object' || Array.isArray(parsed.data)) {
-      alert('El archivo no tiene el formato esperado de un respaldo de AXIOM.');
+      await appAlert('El archivo no tiene el formato esperado de un respaldo de AXIOM.', { tone: 'error' });
       event.target.value = '';
       return;
     }
@@ -1423,7 +2134,7 @@ function importAllData(event) {
     // Importar + fusionar genera un estado local nuevo que puede no existir aun en nube.
     markLocalDataModified();
 
-    alert(`Importación fusionada: ${mergeCounts.chats} conversaciones y ${mergeCounts.projects} proyectos disponibles.`);
+    await appAlert(`Importación fusionada: ${mergeCounts.chats} conversaciones y ${mergeCounts.projects} proyectos disponibles.`, { tone: 'success' });
 
     event.target.value = '';
     location.reload();
@@ -1583,113 +2294,132 @@ function closeFileViewer() {
 
 function setupSettingsModal() {
   if (document.getElementById('settingsModal')) return;
-  
+
   const modalHTML = `
-    <div id="settingsModal" style="display: none; position: fixed; inset: 0; background: rgba(15, 14, 13, 0.85); z-index: 10000; align-items: center; justify-content: center; backdrop-filter: blur(2px);">
-      <div style="background: var(--surface); padding: 28px; border-radius: 8px; border: 1px solid var(--border); width: 450px; max-width: 90%; max-height: 85vh; overflow-y: auto; animation: slideIn 0.3s ease;" id="settingsModalContent">
-        <h3 style="margin-bottom: 8px; font-weight: 500; font-size: 18px; color: var(--text); letter-spacing: 0.02em;">Ajustes del Sistema</h3>
-        <p style="color: var(--text-muted); font-size: 12px; margin-bottom: 24px; line-height: 1.5;">Selecciona el motor de procesamiento para las nuevas sesiones. Las sesiones históricas mantendrán inmutablemente su motor de creación.</p>
-        
-        <h4 style="margin-bottom: 8px; font-weight: 500; font-size: 14px; color: var(--text);">Clave de Acceso (API Key)</h4>
-        <input type="password" id="settingsApiKeyInput" placeholder="sk-or-v1-..." style="width: 100%; padding: 12px 14px; background: var(--bg); border: 1px solid var(--border); color: var(--text); border-radius: var(--radius); font-family: inherit; font-size: 14px; margin-bottom: 24px; outline: none; transition: border-color 0.2s;" onfocus="this.style.borderColor='var(--amber-dim)'" onblur="this.style.borderColor='var(--border)'" />
-        
-        <h4 style="margin-bottom: 10px; font-weight: 500; font-size: 14px; color: var(--text);">Apariencia</h4>
-        <div style="display: flex; gap: 8px; margin-bottom: 24px;" id="settingsThemeOptions">
-          <button class="theme-option" data-theme-val="auto">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
-            Automático
+    <div id="settingsModal" class="settings-modal" style="display: none;" role="dialog" aria-modal="true" aria-labelledby="settingsModalTitle">
+      <div class="settings-panel" id="settingsModalContent">
+        <header class="settings-header">
+          <div class="settings-heading">
+            <h3 class="settings-title" id="settingsModalTitle">Ajustes del Sistema</h3>
+            <p class="settings-subtitle">Selecciona el motor de procesamiento para las nuevas sesiones. Las sesiones históricas mantendrán inmutablemente su motor de creación.</p>
+          </div>
+          <button type="button" class="settings-close" id="settingsCloseBtn" aria-label="Cerrar ajustes" title="Cerrar (Esc)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
           </button>
-          <button class="theme-option" data-theme-val="dark">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
-            Oscuro
-          </button>
-          <button class="theme-option" data-theme-val="light">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>
-            Claro
-          </button>
-        </div>
-        
-        <h4 style="margin-bottom: 12px; font-weight: 500; font-size: 14px; color: var(--text);">Motor de Inferencia Prioritario</h4>
-        
-        <div style="display: flex; flex-direction: column; gap: 10px; margin-bottom: 24px;" id="settingsModelOptions">
-          
-          <div class="settings-option" data-model="mistralai/mistral-small-24b-instruct-2501">
-            <div class="option-radio"></div>
-            <div class="option-details">
-              <div class="option-name">Mistral Small 24B</div>
-              <div class="option-desc">16K Palabras como contexto máximo.</div>
-            </div>
+        </header>
+
+        <div class="settings-body">
+          <div class="settings-col">
+
+            <section class="settings-section">
+              <h4 class="settings-section-title">Apariencia</h4>
+              <div class="settings-theme-row" id="settingsThemeOptions">
+                <button class="theme-option" data-theme-val="auto">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+                  Automático
+                </button>
+                <button class="theme-option" data-theme-val="dark">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+                  Oscuro
+                </button>
+                <button class="theme-option" data-theme-val="light">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>
+                  Claro
+                </button>
+              </div>
+            </section>
+
+            <section class="settings-section">
+              <h4 class="settings-section-title">Motor de Inferencia Personalizado</h4>
+              <div class="settings-model-grid" id="settingsModelOptions">
+                <!-- Originamente vacío. El usuario agrega modelos aquí. -->
+              </div>
+            </section>
+
+            <section class="settings-section">
+              <h4 class="settings-section-title">Modelo OpenRouter Personalizado (ID)</h4>
+              <input type="text" id="settingsCustomModelInput" class="settings-input settings-autocomplete-input" placeholder="ej: openai/gpt-4.1-mini" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" name="axiom-custom-model-id" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" data-form-type="other" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="settingsCustomModelList" aria-haspopup="listbox" />
+              <p class="settings-hint">Escribe para ver sugerencias del catálogo de OpenRouter en vivo (listarlo no consume créditos). Haz clic en «Agregar» para incluir la IA seleccionada en tu motor de inferencia personalizado.</p>
+              <div class="settings-btn-row">
+                <button id="settingsCustomModelAddBtn" class="data-action-btn" style="color: var(--amber); border-color: var(--amber-dim);">Agregar</button>
+                <button id="settingsCustomModelValidateBtn" class="data-action-btn">Validar ID</button>
+                <button id="settingsCustomModelClearBtn" class="data-action-btn" style="color: #d15555; border-color: rgba(209, 85, 85, 0.35);">Limpiar</button>
+              </div>
+            </section>
+
+            <section class="settings-section">
+              <h4 class="settings-section-title">Contexto Extendido</h4>
+              <textarea id="settingsExtendedContextInput" class="settings-input settings-textarea" rows="6" placeholder="Instrucciones permanentes, preferencias y datos que la IA debe recordar siempre. Ej: Responde siempre en español. Prefiero respuestas breves y directas. Trabajo en Roblox Studio..." spellcheck="false"></textarea>
+              <p class="settings-hint">Texto permanente que se envía completo junto al contexto habitual en cada respuesta, sin recortes por la ventana de contexto. Máximo fijo: 4.000 caracteres.</p>
+              <div class="settings-extended-row">
+                <span class="settings-extended-counter" id="settingsExtendedContextCounter">0 / 4000</span>
+              </div>
+            </section>
+
           </div>
-          
-          <div class="settings-option" data-model="mistralai/mistral-small-2603">
-            <div class="option-radio"></div>
-            <div class="option-details">
-              <div class="option-name">Mistral Small 2603</div>
-              <div class="option-desc">120K Palabras como contexto máximo.</div>
-            </div>
+
+          <div class="settings-col">
+
+            <section class="settings-card">
+              <h4 class="settings-section-title">Acceso remoto</h4>
+              <p class="settings-hint" style="margin-top: 0; margin-bottom: 10px;">Usa tu contraseña para habilitar el chat, la búsqueda web y el respaldo en GitHub.</p>
+              <div class="settings-field">
+                <input type="text" id="settingsCloudPasswordInput" class="settings-input is-secret" placeholder="Contraseña cloud" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" name="axiom-cloud-unlock-field" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" data-form-type="other" />
+                <div class="settings-field-actions">
+                  <button type="button" class="settings-field-btn" id="settingsCloudPasswordToggle" aria-label="Mostrar contraseña" title="Mostrar u ocultar la contraseña">Mostrar</button>
+                  <button type="button" class="settings-field-btn" id="settingsCloudPasswordCopy" aria-label="Copiar contraseña" title="Copiar la contraseña al portapapeles">Copiar</button>
+                </div>
+              </div>
+              <div class="settings-btn-row">
+                <button id="settingsCloudUnlockBtn" class="data-action-btn">Desbloquear acceso</button>
+              </div>
+              <div class="settings-btn-grid">
+                <button id="settingsCloudBackupBtn" class="data-action-btn" disabled style="opacity: 0.45; cursor: not-allowed;">Respaldar en Nube</button>
+                <button id="settingsCloudRestoreBtn" class="data-action-btn" disabled style="opacity: 0.45; cursor: not-allowed;">Restaurar desde Nube</button>
+              </div>
+              <p id="settingsCloudStatusText" class="settings-status">Acceso remoto bloqueado.</p>
+            </section>
+
+            <section class="settings-card">
+              <h4 class="settings-section-title">Gestión de Datos</h4>
+              <p class="settings-hint" style="margin-top: 0; margin-bottom: 10px;">Exporta toda la información de la plataforma (conversaciones, proyectos, configuración) a un archivo JSON. Al importar un archivo, AXIOM fusiona datos locales y externos para minimizar pérdidas.</p>
+              <div class="settings-btn-grid">
+                <button id="settingsExportBtn" class="data-action-btn">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+                  Exportar Datos
+                </button>
+                <button id="settingsImportBtn" class="data-action-btn">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10" transform="rotate(180 12 12)"/><line x1="12" y1="9" x2="12" y2="21"/></svg>
+                  Importar Datos
+                </button>
+              </div>
+              <input type="file" id="settingsImportFileInput" accept=".json" style="position: absolute; opacity: 0; pointer-events: none; width: 0; height: 0;" />
+            </section>
+
+            <section class="settings-card">
+              <h4 class="settings-section-title">Estado Local</h4>
+              <dl class="settings-stats" id="settingsLocalStats">
+                <div><dt>Conversaciones</dt><dd data-stat="chats">—</dd></div>
+                <div><dt>Proyectos</dt><dd data-stat="projects">—</dd></div>
+                <div><dt>Mensajes</dt><dd data-stat="messages">—</dd></div>
+                <div><dt>Almacenamiento</dt><dd data-stat="storage">—</dd></div>
+              </dl>
+            </section>
+
           </div>
-          
-          <div class="settings-option" data-model="google/gemini-2.5-flash">
-            <div class="option-radio"></div>
-            <div class="option-details">
-              <div class="option-name">Gemini 2.5 Flash 👁️</div>
-              <div class="option-desc">Multimodal nativo. Permite enviar imágenes puras.</div>
-            </div>
-          </div>
-          
-          <div class="settings-option" data-model="liquid/lfm-2-24b-a2b">
-            <div class="option-radio"></div>
-            <div class="option-details">
-              <div class="option-name">Liquid LFM-2 24B</div>
-              <div class="option-desc">16K Palabras como contexto máximo.</div>
-            </div>
-          </div>
-          
         </div>
 
-        <h4 style="margin-bottom: 8px; font-weight: 500; font-size: 14px; color: var(--text);">Modelo OpenRouter Personalizado (ID)</h4>
-        <p style="color: var(--text-muted); font-size: 12px; margin-bottom: 10px; line-height: 1.5;">Introduce la ID exacta del modelo (formato proveedor/modelo). Al guardarla, se aplica como modelo por defecto para nuevas conversaciones.</p>
-        <input type="text" id="settingsCustomModelInput" placeholder="ej: openai/gpt-4.1-mini" style="width: 100%; padding: 12px 14px; background: var(--bg); border: 1px solid var(--border); color: var(--text); border-radius: var(--radius); font-family: inherit; font-size: 14px; margin-bottom: 10px; outline: none; transition: border-color 0.2s;" onfocus="this.style.borderColor='var(--amber-dim)'" onblur="this.style.borderColor='var(--border)'" />
-        <div style="display: flex; gap: 10px; margin-bottom: 24px;">
-          <button id="settingsCustomModelValidateBtn" class="data-action-btn">Validar ID</button>
-          <button id="settingsCustomModelSaveBtn" class="data-action-btn">Guardar ID</button>
-          <button id="settingsCustomModelClearBtn" class="data-action-btn" style="color: #d15555; border-color: rgba(209, 85, 85, 0.35);">Borrar ID</button>
-        </div>
-
-        <h4 style="margin-bottom: 8px; font-weight: 500; font-size: 14px; color: var(--text);">Respaldo en Nube (GitHub)</h4>
-        <p style="color: var(--text-muted); font-size: 12px; margin-bottom: 10px; line-height: 1.5;">Desbloquea el modo cloud con tu contraseña privada, luego podrás respaldar o restaurar el estado global desde GitHub.</p>
-        <input type="password" id="settingsCloudPasswordInput" placeholder="Contraseña cloud" style="width: 100%; padding: 12px 14px; background: var(--bg); border: 1px solid var(--border); color: var(--text); border-radius: var(--radius); font-family: inherit; font-size: 14px; margin-bottom: 10px; outline: none; transition: border-color 0.2s;" onfocus="this.style.borderColor='var(--amber-dim)'" onblur="this.style.borderColor='var(--border)'" />
-        <div style="display: flex; gap: 10px; margin-bottom: 10px;">
-          <button id="settingsCloudUnlockBtn" class="data-action-btn">Desbloquear Nube</button>
-          <button id="settingsCloudBackupBtn" class="data-action-btn" disabled style="opacity: 0.45; cursor: not-allowed;">Respaldar en Nube</button>
-          <button id="settingsCloudRestoreBtn" class="data-action-btn" disabled style="opacity: 0.45; cursor: not-allowed;">Restaurar desde Nube</button>
-        </div>
-        <p id="settingsCloudStatusText" style="color: var(--text-muted); font-size: 12px; margin-bottom: 24px; line-height: 1.5;">Nube bloqueada. Desbloquea con tu contraseña para habilitar operaciones remotas.</p>
-        
-        <div style="border-top: 1px solid var(--border); margin-bottom: 20px;"></div>
-
-        <h4 style="margin-bottom: 6px; font-weight: 500; font-size: 14px; color: var(--text);">Gestión de Datos</h4>
-        <p style="color: var(--text-muted); font-size: 12px; margin-bottom: 14px; line-height: 1.5;">Exporta toda la información de la plataforma (conversaciones, proyectos, configuración) a un archivo JSON. Al importar un archivo, AXIOM fusiona datos locales y externos para minimizar pérdidas.</p>
-        
-        <div style="display: flex; gap: 10px; margin-bottom: 24px;">
-          <button id="settingsExportBtn" class="data-action-btn">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-            Exportar Datos
-          </button>
-          <button id="settingsImportBtn" class="data-action-btn">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10" transform="rotate(180 12 12)"/><line x1="12" y1="9" x2="12" y2="21"/></svg>
-            Importar Datos
-          </button>
-          <input type="file" id="settingsImportFileInput" accept=".json" style="position: absolute; opacity: 0; pointer-events: none; width: 0; height: 0;" />
-        </div>
-
-        <div style="display: flex; justify-content: flex-end; gap: 10px;">
-          <button id="setModalCancel" style="padding: 8px 16px; background: transparent; border: 1px solid var(--border); color: var(--text-muted); font-size: 13px; border-radius: var(--radius); cursor: pointer; transition: all 0.2s;" onmouseover="this.style.color='var(--text)'; this.style.borderColor='var(--amber-dim)';" onmouseout="this.style.color='var(--text-muted)'; this.style.borderColor='var(--border)';">Descartar</button>
-          <button id="setModalSave" style="padding: 8px 16px; background: var(--amber); border: none; color: #0f0e0d; font-size: 13px; font-weight: 500; border-radius: var(--radius); cursor: pointer; transition: all 0.2s;" onmouseover="this.style.transform='scale(1.05)'" onmouseout="this.style.transform='scale(1)'">Aplicar Cambios</button>
-        </div>
+        <footer class="settings-footer">
+          <span class="settings-footer-hint">Esc o «Descartar» para salir sin aplicar.</span>
+          <div class="settings-footer-actions">
+            <button id="setModalCancel" class="settings-btn-ghost">Descartar</button>
+            <button id="setModalSave" class="settings-btn-primary">Aplicar Cambios</button>
+          </div>
+        </footer>
       </div>
     </div>
   `;
+
   document.body.insertAdjacentHTML('beforeend', modalHTML);
 }
 
@@ -1697,47 +2427,90 @@ function openSettingsModal() {
   const modal = document.getElementById('settingsModal');
   const cancelBtn = document.getElementById('setModalCancel');
   const saveBtn = document.getElementById('setModalSave');
-  const options = modal.querySelectorAll('.settings-option');
-  const apiKeyInput = document.getElementById('settingsApiKeyInput');
   const themeOptions = modal.querySelectorAll('.theme-option');
   const customModelInput = document.getElementById('settingsCustomModelInput');
   const customModelValidateBtn = document.getElementById('settingsCustomModelValidateBtn');
-  const customModelSaveBtn = document.getElementById('settingsCustomModelSaveBtn');
   const customModelClearBtn = document.getElementById('settingsCustomModelClearBtn');
+  const extendedContextInput = document.getElementById('settingsExtendedContextInput');
+  const extendedContextCounter = document.getElementById('settingsExtendedContextCounter');
   const cloudPasswordInput = document.getElementById('settingsCloudPasswordInput');
+  const cloudPasswordToggleBtn = document.getElementById('settingsCloudPasswordToggle');
+  const cloudPasswordCopyBtn = document.getElementById('settingsCloudPasswordCopy');
   const cloudUnlockBtn = document.getElementById('settingsCloudUnlockBtn');
   const cloudBackupBtn = document.getElementById('settingsCloudBackupBtn');
   const cloudRestoreBtn = document.getElementById('settingsCloudRestoreBtn');
   const cloudStatusText = document.getElementById('settingsCloudStatusText');
+  const closeBtn = document.getElementById('settingsCloseBtn');
 
-  if (apiKeyInput) apiKeyInput.value = OPENROUTER_API_KEY;
+  const supportsTextSecurity = (() => {
+    try {
+      return typeof CSS !== 'undefined' && typeof CSS.supports === 'function'
+        && (CSS.supports('-webkit-text-security', 'disc') || CSS.supports('text-security', 'disc'));
+    } catch {
+      return false;
+    }
+  })();
+
   if (customModelInput) customModelInput.value = localStorage.getItem(CUSTOM_MODEL_STORAGE_KEY) || '';
+
+  // Contexto extendido: cargar texto, con contador en vivo (máximo fijo).
+  const updateExtendedCounter = () => {
+    if (!extendedContextCounter) return;
+    const length = extendedContextInput ? extendedContextInput.value.length : 0;
+    extendedContextCounter.textContent = `${length} / ${EXTENDED_CONTEXT_FIXED_MAX}`;
+  };
+  if (extendedContextInput) {
+    extendedContextInput.value = localStorage.getItem(EXTENDED_CONTEXT_STORAGE_KEY) || '';
+    extendedContextInput.maxLength = EXTENDED_CONTEXT_FIXED_MAX;
+    extendedContextInput.oninput = updateExtendedCounter;
+  }
+  updateExtendedCounter();
+
+  const localStatsEl = document.getElementById('settingsLocalStats');
+  if (localStatsEl) {
+    const chats = Array.isArray(chatHistory) ? chatHistory : [];
+    const projectsCount = Array.isArray(projects) ? projects.length : 0;
+    const messagesCount = chats.reduce(
+      (total, chat) => total + (chat && Array.isArray(chat.messages) ? chat.messages.length : 0),
+      0
+    );
+
+    // localStorage suele almacenar UTF-16: ~2 bytes por caracter.
+    const storedBytes = BACKUP_STORAGE_KEYS.reduce((total, key) => {
+      const value = localStorage.getItem(key);
+      return value ? total + (key.length + value.length) * 2 : total;
+    }, 0);
+    const usedKB = storedBytes / 1024;
+    const storageLabel = usedKB >= 1024
+      ? `${(usedKB / 1024).toFixed(1)} MB`
+      : `${Math.max(1, Math.round(usedKB))} KB`;
+
+    const setStat = (name, value) => {
+      const el = localStatsEl.querySelector(`[data-stat="${name}"]`);
+      if (el) el.innerText = value;
+    };
+
+    setStat('chats', String(chats.length));
+    setStat('projects', String(projectsCount));
+    setStat('messages', String(messagesCount));
+    setStat('storage', storageLabel);
+  }
 
   let themeDraft = currentTheme;
 
   // Set UI selection based on state
   let selectedDraft = defaultGlobalModel;
 
-  const hasPresetSelection = () => Array.from(options).some(opt => opt.classList.contains('selected'));
-
   const getCustomModelDraft = () => customModelInput ? customModelInput.value.trim() : '';
 
   const validateCustomModelFormat = (customModelId) => {
     if (!customModelId) {
-      return { valid: false, message: 'Debes escribir una ID de modelo para guardarla.' };
+      return { valid: false, message: 'Debes escribir una ID de modelo para agregarla.' };
     }
     if (!customModelId.includes('/')) {
       return { valid: false, message: 'La ID parece invalida. Usa el formato proveedor/modelo (ejemplo: openai/gpt-4.1-mini).' };
     }
     return { valid: true };
-  };
-
-  const applyCustomModelAsDefault = (customModelId) => {
-    localStorage.setItem(CUSTOM_MODEL_STORAGE_KEY, customModelId);
-    selectedDraft = customModelId;
-    defaultGlobalModel = customModelId;
-    localStorage.setItem('axiom_model', defaultGlobalModel);
-    options.forEach(o => o.classList.remove('selected'));
   };
 
   const setCloudStatusText = (message, tone = 'muted') => {
@@ -1765,7 +2538,7 @@ function openSettingsModal() {
 
       if (!status.authenticated) {
         setCloudActionAvailability(false);
-        setCloudStatusText('Nube bloqueada. Desbloquea con tu contraseña para habilitar operaciones remotas.', 'muted');
+        setCloudStatusText('Acceso remoto bloqueado.', 'muted');
         return status;
       }
 
@@ -1785,44 +2558,441 @@ function openSettingsModal() {
       setCloudActionAvailability(false);
       setCloudStatusText(`No se pudo consultar el estado cloud: ${error.message}`, 'error');
       if (!silent) {
-        alert(`No se pudo consultar el estado cloud: ${error.message}`);
+        await appAlert(`No se pudo consultar el estado cloud: ${error.message}`, { tone: 'error' });
       }
       return null;
     }
   };
 
-  if (customModelInput) {
-    customModelInput.oninput = () => {
-      const typedModelId = customModelInput.value.trim();
+  const customModelAddBtn = document.getElementById('settingsCustomModelAddBtn');
+  let userModels = [];
+  try {
+    userModels = JSON.parse(localStorage.getItem('axiom_user_models')) || [];
+  } catch {
+    userModels = [];
+  }
 
-      if (typedModelId) {
-        options.forEach(o => o.classList.remove('selected'));
-        selectedDraft = typedModelId;
+  const saveUserModels = () => {
+    localStorage.setItem('axiom_user_models', JSON.stringify(userModels));
+    markLocalDataModified();
+  };
+
+  const getUserModelOptions = () => modal.querySelectorAll('.settings-option');
+
+  const renderUserModelsList = () => {
+    const container = document.getElementById('settingsModelOptions');
+    if (!container) return;
+    container.innerHTML = '';
+
+    if (!userModels.length) {
+      container.innerHTML = `
+        <div style="padding: 16px; text-align: center; color: var(--text-muted); font-size: 12.5px; border: 1px dashed var(--border); border-radius: var(--radius); background: var(--surface);">
+          No hay modelos agregados. Escribe o selecciona una ID en el buscador inferior y haz clic en «Agregar».
+        </div>
+      `;
+      return;
+    }
+
+    userModels.forEach((modelId) => {
+      const opt = document.createElement('div');
+      opt.className = `settings-option ${selectedDraft === modelId ? 'selected' : ''}`;
+      opt.setAttribute('data-model', modelId);
+
+      const radio = document.createElement('div');
+      radio.className = 'option-radio';
+
+      const details = document.createElement('div');
+      details.className = 'option-details';
+
+      const nameEl = document.createElement('div');
+      nameEl.className = 'option-name';
+      nameEl.textContent = modelId;
+
+      const descEl = document.createElement('div');
+      descEl.className = 'option-desc';
+      descEl.textContent = 'Motor de inferencia personalizado';
+
+      details.append(nameEl, descEl);
+
+      const deleteBtn = document.createElement('button');
+      deleteBtn.type = 'button';
+      deleteBtn.title = 'Eliminar modelo';
+      deleteBtn.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>`;
+      deleteBtn.style.cssText = 'background: transparent; border: none; color: var(--text-muted); cursor: pointer; padding: 6px; border-radius: 4px; display: flex; align-items: center; justify-content: center; transition: color 0.2s;';
+      deleteBtn.onmouseover = () => deleteBtn.style.color = '#d15555';
+      deleteBtn.onmouseout = () => deleteBtn.style.color = 'var(--text-muted)';
+      deleteBtn.onclick = async (e) => {
+        e.stopPropagation();
+        const confirmed = await appConfirm(
+          `¿Quitar el modelo "${modelId}" de tu motor de inferencia personalizado?`,
+          { tone: 'warn', danger: true, title: 'Quitar modelo', confirmLabel: 'Quitar', cancelLabel: 'Cancelar' }
+        );
+        if (!confirmed) return;
+        userModels = userModels.filter(m => m !== modelId);
+        saveUserModels();
+        if (selectedDraft === modelId) {
+          selectedDraft = userModels.length > 0 ? userModels[0] : DEFAULT_MODEL_FALLBACK;
+        }
+        renderUserModelsList();
+      };
+
+      opt.append(radio, details, deleteBtn);
+      opt.onclick = () => {
+        getUserModelOptions().forEach(o => o.classList.remove('selected'));
+        opt.classList.add('selected');
+        selectedDraft = modelId;
+      };
+
+      container.appendChild(opt);
+    });
+  };
+
+  renderUserModelsList();
+
+  if (customModelAddBtn) {
+    customModelAddBtn.onclick = async () => {
+      const customModelId = getCustomModelDraft();
+      const formatCheck = validateCustomModelFormat(customModelId);
+      if (!formatCheck.valid) {
+        await appAlert(formatCheck.message, { tone: 'warn' });
         return;
       }
 
-      if (!hasPresetSelection()) {
-        selectedDraft = DEFAULT_MODEL_FALLBACK;
-        options.forEach(opt => {
-          opt.classList.toggle('selected', opt.getAttribute('data-model') === selectedDraft);
+      if (!userModels.includes(customModelId)) {
+        userModels.push(customModelId);
+        saveUserModels();
+      }
+
+      selectedDraft = customModelId;
+      renderUserModelsList();
+      if (customModelInput) customModelInput.value = '';
+
+      await appAlert(`Modelo "${customModelId}" agregado a tu motor de inferencia personalizado.`, { tone: 'success' });
+    };
+  }
+
+  if (customModelInput) {
+    customModelInput.oninput = () => {
+      openCustomModelSuggestions();
+    };
+  }
+
+  // --- Autocompletado del modelo personalizado (catálogo de OpenRouter) ---
+  const staleModelList = document.getElementById('settingsCustomModelList');
+  if (staleModelList) staleModelList.remove();
+
+  const customModelList = document.createElement('div');
+  customModelList.className = 'settings-autocomplete-list';
+  customModelList.id = 'settingsCustomModelList';
+  customModelList.setAttribute('role', 'listbox');
+  customModelList.setAttribute('aria-label', 'Modelos disponibles en OpenRouter');
+  customModelList.hidden = true;
+  document.body.appendChild(customModelList);
+
+  let openRouterModels = null;
+  let modelsLoadState = 'idle'; // idle | loading | ready | error
+  let modelsLoadError = '';
+  let modelListOpen = false;
+  let modelListItems = [];
+  let modelListActiveIndex = -1;
+
+  const closeCustomModelSuggestions = () => {
+    modelListOpen = false;
+    modelListActiveIndex = -1;
+    modelListItems = [];
+    customModelList.hidden = true;
+    if (customModelList.childElementCount) customModelList.innerHTML = '';
+    if (customModelInput) {
+      customModelInput.setAttribute('aria-expanded', 'false');
+      customModelInput.removeAttribute('aria-activedescendant');
+    }
+  };
+
+  // La lista vive fuera del panel (position: fixed) para que el scroll del
+  // modal no la recorte. Se recoloca respecto al campo al abrir o redimensionar.
+  const positionCustomModelList = () => {
+    if (!customModelInput || customModelList.hidden) return;
+
+    const rect = customModelInput.getBoundingClientRect();
+    const width = Math.min(Math.max(rect.width, 280), window.innerWidth - 16);
+    const spaceBelow = window.innerHeight - rect.bottom - 12;
+    const spaceAbove = rect.top - 12;
+    const openUp = spaceBelow < 200 && spaceAbove > spaceBelow;
+    const maxHeight = Math.max(140, Math.min(320, openUp ? spaceAbove - 6 : spaceBelow - 6));
+
+    customModelList.style.width = `${width}px`;
+    customModelList.style.maxHeight = `${maxHeight}px`;
+    customModelList.style.left = `${Math.min(Math.max(8, rect.left), window.innerWidth - width - 8)}px`;
+
+    if (openUp) {
+      customModelList.style.top = `${rect.top - 6}px`;
+      customModelList.style.transform = 'translateY(-100%)';
+    } else {
+      customModelList.style.top = `${rect.bottom + 6}px`;
+      customModelList.style.transform = 'none';
+    }
+  };
+
+  const appendModelListNotice = (message, className, retry) => {
+    const notice = document.createElement('div');
+    notice.className = `settings-autocomplete-notice${className ? ` ${className}` : ''}`;
+
+    const text = document.createElement('span');
+    text.textContent = message;
+    notice.appendChild(text);
+
+    if (retry) {
+      const retryBtn = document.createElement('button');
+      retryBtn.type = 'button';
+      retryBtn.className = 'settings-autocomplete-retry';
+      retryBtn.textContent = 'Reintentar';
+      retryBtn.onclick = retry;
+      notice.appendChild(retryBtn);
+    }
+
+    customModelList.appendChild(notice);
+  };
+
+  const formatModelContext = (tokens) => {
+    if (!tokens || tokens <= 0) return '';
+    if (tokens >= 1000000) {
+      const millions = tokens / 1000000;
+      return `${millions % 1 === 0 ? millions : millions.toFixed(1)}M ctx`;
+    }
+    if (tokens >= 1000) return `${Math.round(tokens / 1000)}K ctx`;
+    return `${tokens} ctx`;
+  };
+
+  const formatModelPrice = (promptPrice) => {
+    if (promptPrice === null || promptPrice === undefined || !Number.isFinite(promptPrice)) return '';
+    if (promptPrice <= 0) return 'GRATIS';
+    const perMillion = promptPrice * 1000000;
+    const digits = perMillion < 0.1 ? 3 : 2;
+    return `$${perMillion.toFixed(digits).replace(/\.?0+$/, '')}/M`;
+  };
+
+  const selectCustomModel = (model) => {
+    if (!customModelInput || !model) return;
+    customModelInput.value = model.id;
+    customModelInput.dispatchEvent(new Event('input', { bubbles: true }));
+    closeCustomModelSuggestions();
+    customModelInput.focus({ preventScroll: true });
+  };
+
+  const buildModelOption = (model, index) => {
+    const item = document.createElement('button');
+    item.type = 'button';
+    item.className = 'settings-autocomplete-item';
+    item.id = `settingsCustomModelOption-${index}`;
+    item.setAttribute('role', 'option');
+    item.setAttribute('aria-selected', 'false');
+
+    const idEl = document.createElement('span');
+    idEl.className = 'settings-autocomplete-id';
+    idEl.textContent = model.id;
+
+    const metaEl = document.createElement('span');
+    metaEl.className = 'settings-autocomplete-meta';
+
+    const contextLabel = formatModelContext(model.context);
+    if (contextLabel) {
+      const contextEl = document.createElement('span');
+      contextEl.textContent = contextLabel;
+      metaEl.appendChild(contextEl);
+    }
+
+    const priceLabel = formatModelPrice(model.prompt);
+    if (priceLabel) {
+      const priceEl = document.createElement('span');
+      priceEl.textContent = priceLabel;
+      if (priceLabel === 'GRATIS') priceEl.classList.add('is-free');
+      metaEl.appendChild(priceEl);
+    }
+
+    const nameEl = document.createElement('span');
+    nameEl.className = 'settings-autocomplete-name';
+    nameEl.textContent = model.name;
+
+    item.append(idEl, metaEl, nameEl);
+    // Evita que el campo pierda el foco antes de procesar el clic.
+    item.addEventListener('mousedown', (event) => event.preventDefault());
+    item.onclick = () => selectCustomModel(model);
+
+    return item;
+  };
+
+  const renderCustomModelSuggestions = () => {
+    if (!customModelInput) return;
+
+    customModelList.innerHTML = '';
+    modelListItems = [];
+    modelListActiveIndex = -1;
+    customModelInput.removeAttribute('aria-activedescendant');
+
+    if (modelsLoadState === 'loading' && !openRouterModels) {
+      appendModelListNotice('Cargando catálogo de OpenRouter…', 'is-loading');
+    } else if (modelsLoadState === 'error' && !openRouterModels) {
+      appendModelListNotice(`No se pudo cargar el catálogo: ${modelsLoadError}`, 'is-error', () => ensureOpenRouterModels(true));
+    } else if (openRouterModels) {
+      const { items, total } = filterOpenRouterModels(openRouterModels, customModelInput.value, 60);
+      modelListItems = items;
+
+      if (!items.length) {
+        appendModelListNotice(`Sin coincidencias para “${customModelInput.value.trim()}”.`, 'is-empty');
+      } else {
+        items.forEach((model, index) => {
+          customModelList.appendChild(buildModelOption(model, index));
         });
+
+        const footer = document.createElement('div');
+        footer.className = 'settings-autocomplete-footer';
+        if (total > items.length) {
+          footer.textContent = `Mostrando ${items.length} de ${total} coincidencias · sigue escribiendo para afinar`;
+        } else {
+          footer.textContent = `${total} ${total === 1 ? 'modelo' : 'modelos'} · ${openRouterModels.length} en el catálogo`;
+        }
+        customModelList.appendChild(footer);
+      }
+    }
+
+    const hasContent = customModelList.childElementCount > 0;
+    customModelList.hidden = !hasContent;
+    if (hasContent) positionCustomModelList();
+    customModelInput.setAttribute('aria-expanded', String(hasContent && modelListOpen));
+  };
+
+  const setModelListActive = (index) => {
+    if (!modelListItems.length) return;
+
+    const total = modelListItems.length;
+    modelListActiveIndex = ((index % total) + total) % total;
+
+    Array.from(customModelList.querySelectorAll('.settings-autocomplete-item')).forEach((el, itemIndex) => {
+      const isActive = itemIndex === modelListActiveIndex;
+      el.classList.toggle('is-active', isActive);
+      el.setAttribute('aria-selected', String(isActive));
+      if (isActive) el.scrollIntoView({ block: 'nearest' });
+    });
+
+    const activeEl = customModelList.querySelector(`#settingsCustomModelOption-${modelListActiveIndex}`);
+    if (activeEl) customModelInput.setAttribute('aria-activedescendant', activeEl.id);
+  };
+
+  const moveModelListActive = (delta) => {
+    if (!modelListItems.length) return;
+    const nextIndex = modelListActiveIndex < 0
+      ? (delta > 0 ? 0 : modelListItems.length - 1)
+      : modelListActiveIndex + delta;
+    setModelListActive(nextIndex);
+  };
+
+  const applyOpenRouterModels = (models) => {
+    if (!models || !models.length) return;
+    openRouterModels = models;
+    modelsLoadState = 'ready';
+    modelsLoadError = '';
+    if (modelListOpen) renderCustomModelSuggestions();
+  };
+
+  const ensureOpenRouterModels = (force = false) => {
+    if (!force && !openRouterModels) {
+      const cached = readOpenRouterModelsCache();
+      if (cached) {
+        openRouterModels = cached;
+        modelsLoadState = 'ready';
+        if (modelListOpen) renderCustomModelSuggestions();
+        // Catálogo cacheado pero caducado: se refresca en segundo plano.
+        if (isOpenRouterModelsCacheStale()) {
+          fetchOpenRouterModels(true).then(applyOpenRouterModels).catch(() => {});
+        }
+        return;
+      }
+    }
+
+    if (openRouterModels && !force) return;
+    if (modelsLoadState === 'loading') return;
+
+    modelsLoadState = 'loading';
+    modelsLoadError = '';
+    if (modelListOpen) renderCustomModelSuggestions();
+
+    fetchOpenRouterModels(force)
+      .then(applyOpenRouterModels)
+      .catch((error) => {
+        modelsLoadState = 'error';
+        modelsLoadError = error && error.message ? error.message : 'Error desconocido';
+        if (modelListOpen) renderCustomModelSuggestions();
+      });
+  };
+
+  const openCustomModelSuggestions = () => {
+    if (!customModelInput) return;
+    modelListOpen = true;
+    ensureOpenRouterModels();
+    renderCustomModelSuggestions();
+  };
+
+  const handleSettingsPointerDown = (event) => {
+    if (!modelListOpen) return;
+    if (customModelList.contains(event.target)) return;
+    if (customModelInput && customModelInput.contains(event.target)) return;
+    closeCustomModelSuggestions();
+  };
+
+  const handleSettingsScroll = () => {
+    // Al hacer scroll (o al desplazar el navegador el campo a la vista) la
+    // lista se recoloca junto al campo en lugar de cerrarse.
+    if (modelListOpen) positionCustomModelList();
+  };
+
+  if (customModelInput) {
+    customModelInput.onfocus = () => openCustomModelSuggestions();
+    customModelInput.onclick = () => {
+      if (!modelListOpen) openCustomModelSuggestions();
+    };
+    customModelInput.onkeydown = (event) => {
+      if (event.key === 'Escape') {
+        if (modelListOpen) {
+          event.preventDefault();
+          event.stopPropagation();
+          closeCustomModelSuggestions();
+        }
+        return;
+      }
+
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        if (!modelListOpen) {
+          openCustomModelSuggestions();
+          if (event.key === 'ArrowDown') setModelListActive(0);
+          event.preventDefault();
+          return;
+        }
+        event.preventDefault();
+        moveModelListActive(event.key === 'ArrowDown' ? 1 : -1);
+        return;
+      }
+
+      if (event.key === 'Enter') {
+        if (modelListOpen && modelListActiveIndex >= 0 && modelListItems[modelListActiveIndex]) {
+          event.preventDefault();
+          event.stopPropagation();
+          selectCustomModel(modelListItems[modelListActiveIndex]);
+        }
+        return;
+      }
+
+      if (event.key === 'Tab') {
+        closeCustomModelSuggestions();
       }
     };
   }
+
+  document.addEventListener('mousedown', handleSettingsPointerDown, true);
+  window.addEventListener('resize', positionCustomModelList);
+  // Captura cualquier scroll (incluido el del cuerpo del modal).
+  window.addEventListener('scroll', handleSettingsScroll, true);
   
-  options.forEach(opt => {
-    opt.classList.remove('selected');
-    if (opt.getAttribute('data-model') === selectedDraft) {
-      opt.classList.add('selected');
-    }
-    
-    // UI toggle handling
-    opt.onclick = () => {
-      options.forEach(o => o.classList.remove('selected'));
-      opt.classList.add('selected');
-      selectedDraft = opt.getAttribute('data-model');
-    };
-  });
+
   
   themeOptions.forEach(opt => {
     opt.classList.remove('selected');
@@ -1831,6 +3001,9 @@ function openSettingsModal() {
       themeOptions.forEach(o => o.classList.remove('selected'));
       opt.classList.add('selected');
       themeDraft = opt.getAttribute('data-theme-val');
+      // Previsualiza el tema al instante: si el usuario descarta, closeModal()
+      // restaura el tema guardado en currentTheme.
+      applyTheme(themeDraft);
     };
   });
 
@@ -1844,7 +3017,29 @@ function openSettingsModal() {
   if (importBtn) importBtn.onclick = () => importFileInput.click();
   if (importFileInput) importFileInput.onchange = importAllData;
 
+  let cloudPasswordHidden = true;
+
+  const applyCloudPasswordVisibility = () => {
+    if (!cloudPasswordInput) return;
+    if (supportsTextSecurity) {
+      // Enmascarado por CSS: sin type="password" el navegador no ofrece su
+      // gestor de contraseñas encima del autocompletado de modelos.
+      cloudPasswordInput.type = 'text';
+      cloudPasswordInput.classList.toggle('is-secret', cloudPasswordHidden);
+    } else {
+      cloudPasswordInput.classList.remove('is-secret');
+      cloudPasswordInput.type = cloudPasswordHidden ? 'password' : 'text';
+    }
+    if (cloudPasswordToggleBtn) {
+      cloudPasswordToggleBtn.innerText = cloudPasswordHidden ? 'Mostrar' : 'Ocultar';
+      cloudPasswordToggleBtn.classList.toggle('active', !cloudPasswordHidden);
+      cloudPasswordToggleBtn.setAttribute('aria-label', cloudPasswordHidden ? 'Mostrar contraseña' : 'Ocultar contraseña');
+    }
+  };
+
   if (cloudPasswordInput) {
+    cloudPasswordHidden = true;
+    applyCloudPasswordVisibility();
     cloudPasswordInput.onkeydown = (event) => {
       if (event.key === 'Enter' && cloudUnlockBtn) {
         event.preventDefault();
@@ -1853,11 +3048,34 @@ function openSettingsModal() {
     };
   }
 
+  if (cloudPasswordToggleBtn) {
+    cloudPasswordToggleBtn.onclick = () => {
+      cloudPasswordHidden = !cloudPasswordHidden;
+      applyCloudPasswordVisibility();
+      if (cloudPasswordInput) cloudPasswordInput.focus({ preventScroll: true });
+    };
+  }
+
+  if (cloudPasswordCopyBtn) {
+    const copyLabel = cloudPasswordCopyBtn.innerText;
+    cloudPasswordCopyBtn.onclick = async () => {
+      const value = cloudPasswordInput ? cloudPasswordInput.value.trim() : '';
+      if (!value) {
+        cloudPasswordCopyBtn.innerText = 'Vacía';
+        setTimeout(() => { cloudPasswordCopyBtn.innerText = copyLabel; }, 1200);
+        return;
+      }
+      const copied = await copyTextToClipboard(value);
+      cloudPasswordCopyBtn.innerText = copied ? 'Copiado' : 'Error';
+      setTimeout(() => { cloudPasswordCopyBtn.innerText = copyLabel; }, 1200);
+    };
+  }
+
   if (cloudUnlockBtn) {
     cloudUnlockBtn.onclick = async () => {
       const password = cloudPasswordInput ? cloudPasswordInput.value.trim() : '';
       if (!password) {
-        alert('Ingresa la contraseña cloud para desbloquear el acceso remoto.');
+        await appAlert('Ingresa la contraseña cloud para desbloquear el acceso remoto.', { tone: 'warn' });
         return;
       }
 
@@ -1869,9 +3087,9 @@ function openSettingsModal() {
         await unlockCloudSession(password);
         if (cloudPasswordInput) cloudPasswordInput.value = '';
         await refreshCloudStatus(true);
-        alert('Acceso cloud habilitado por 7 días en este navegador.');
+        await appAlert('Acceso remoto habilitado por 7 días en este navegador.', { tone: 'success' });
       } catch (error) {
-        alert(`No se pudo desbloquear el acceso cloud: ${error.message}`);
+        await appAlert(`No se pudo desbloquear el acceso cloud: ${error.message}`, { tone: 'error' });
       } finally {
         setCloudButtonEnabled(cloudUnlockBtn, true);
         cloudUnlockBtn.innerText = originalLabel;
@@ -1887,9 +3105,9 @@ function openSettingsModal() {
 
       try {
         const result = await backupDataToCloud();
-        alert(`Respaldo cloud completado. Marca remota: ${formatCloudTimestamp(result.modifiedAt)}.`);
+        await appAlert(`Respaldo cloud completado. Marca remota: ${formatCloudTimestamp(result.modifiedAt)}.`, { tone: 'success' });
       } catch (error) {
-        alert(`No se pudo completar el respaldo cloud: ${error.message}`);
+        await appAlert(`No se pudo completar el respaldo cloud: ${error.message}`, { tone: 'error' });
       } finally {
         cloudBackupBtn.innerText = originalLabel;
         await refreshCloudStatus(true);
@@ -1902,7 +3120,7 @@ function openSettingsModal() {
       try {
         await restoreDataFromCloudAndReload({ skipConfirm: false });
       } catch (error) {
-        alert(`No se pudo restaurar el respaldo cloud: ${error.message}`);
+        await appAlert(`No se pudo restaurar el respaldo cloud: ${error.message}`, { tone: 'error' });
       }
     };
   }
@@ -1914,7 +3132,7 @@ function openSettingsModal() {
       const customModelId = getCustomModelDraft();
       const formatCheck = validateCustomModelFormat(customModelId);
       if (!formatCheck.valid) {
-        alert(formatCheck.message);
+        await appAlert(formatCheck.message, { tone: 'warn' });
         return;
       }
 
@@ -1924,34 +3142,18 @@ function openSettingsModal() {
       customModelValidateBtn.innerText = 'Validando...';
 
       try {
-        const apiKeyRaw = apiKeyInput ? apiKeyInput.value.trim() : OPENROUTER_API_KEY;
-        const normalizedApiKey = apiKeyRaw.replace(/^Bearer\s+/i, '').replace(/^['\"]|['\"]$/g, '').trim();
-        const headers = { 'Content-Type': 'application/json' };
-        if (normalizedApiKey && normalizedApiKey.length >= 10) {
-          headers['Authorization'] = `Bearer ${normalizedApiKey}`;
-        }
-
-        const response = await fetch('https://openrouter.ai/api/v1/models', {
-          method: 'GET',
-          headers
-        });
-
-        if (!response.ok) {
-          throw new Error(`Error API: ${response.status}`);
-        }
-
-        const payload = await response.json();
-        const models = Array.isArray(payload && payload.data) ? payload.data : [];
+        // Reutiliza el catálogo ya cargado/cacheado por el autocompletado.
+        const models = await fetchOpenRouterModels();
         const exists = models.some(model => model && typeof model.id === 'string' && model.id.toLowerCase() === customModelId.toLowerCase());
 
         if (exists) {
-          alert(`ID validada correctamente en OpenRouter:\n${customModelId}`);
+          await appAlert(`ID validada correctamente en OpenRouter:\n${customModelId}`, { tone: 'success' });
         } else {
-          alert(`No se encontró la ID \"${customModelId}\" en el catálogo de OpenRouter.`);
+          await appAlert(`No se encontró la ID "${customModelId}" en el catálogo de OpenRouter.`, { tone: 'warn' });
         }
       } catch (error) {
         console.error('No se pudo validar la ID de modelo en OpenRouter:', error);
-        alert(`No se pudo validar la ID con OpenRouter.\n\n${error.message}`);
+        await appAlert(`No se pudo validar la ID con OpenRouter.\n\n${error.message}`, { tone: 'error' });
       } finally {
         customModelValidateBtn.disabled = false;
         customModelValidateBtn.style.opacity = '1';
@@ -1960,27 +3162,8 @@ function openSettingsModal() {
     };
   }
   
-  if (customModelSaveBtn) {
-    customModelSaveBtn.onclick = () => {
-      const customModelId = getCustomModelDraft();
-      const formatCheck = validateCustomModelFormat(customModelId);
-      if (!formatCheck.valid) {
-        alert(formatCheck.message);
-        return;
-      }
-
-      applyCustomModelAsDefault(customModelId);
-      markLocalDataModified();
-      if (!currentChatId) {
-        updateTopbarModel(defaultGlobalModel);
-      }
-
-      alert('Modelo personalizado guardado y aplicado por defecto.');
-    };
-  }
-
   if (customModelClearBtn) {
-    customModelClearBtn.onclick = () => {
+    customModelClearBtn.onclick = async () => {
       const customStoredId = localStorage.getItem(CUSTOM_MODEL_STORAGE_KEY) || '';
       localStorage.removeItem(CUSTOM_MODEL_STORAGE_KEY);
       if (customStoredId) {
@@ -1988,75 +3171,76 @@ function openSettingsModal() {
       }
       if (customModelInput) customModelInput.value = '';
 
-      if (selectedDraft === customStoredId) {
-        selectedDraft = DEFAULT_MODEL_FALLBACK;
-      }
-
-      options.forEach(opt => {
-        opt.classList.toggle('selected', opt.getAttribute('data-model') === selectedDraft);
-      });
-
-      if (defaultGlobalModel === customStoredId) {
-        defaultGlobalModel = selectedDraft || DEFAULT_MODEL_FALLBACK;
-        localStorage.setItem('axiom_model', defaultGlobalModel);
-        markLocalDataModified();
-        if (!currentChatId) {
-          updateTopbarModel(defaultGlobalModel);
-        }
-      }
-
-      alert('Modelo personalizado eliminado.');
+      await appAlert('Campo de modelo personalizado limpio.', { tone: 'info' });
     };
   }
   
+  const handleEscape = (event) => {
+    if (event.key === 'Escape') closeModal();
+  };
+
   const closeModal = () => {
+    // Si el usuario previsualizó un tema y no guardó, se vuelve al tema real.
+    applyTheme(currentTheme);
     modal.style.display = 'none';
-    options.forEach(opt => opt.onclick = null);
+    document.removeEventListener('keydown', handleEscape);
+    modal.onclick = null;
     themeOptions.forEach(opt => opt.onclick = null);
-    if (customModelInput) customModelInput.oninput = null;
+    if (customModelInput) {
+      customModelInput.oninput = null;
+      customModelInput.onfocus = null;
+      customModelInput.onclick = null;
+      customModelInput.onkeydown = null;
+    }
+    closeCustomModelSuggestions();
+    customModelList.remove();
+    document.removeEventListener('mousedown', handleSettingsPointerDown, true);
+    window.removeEventListener('resize', positionCustomModelList);
+    window.removeEventListener('scroll', handleSettingsScroll, true);
     if (cloudPasswordInput) cloudPasswordInput.onkeydown = null;
     if (importFileInput) importFileInput.onchange = null;
     if (cloudUnlockBtn) cloudUnlockBtn.onclick = null;
     if (cloudBackupBtn) cloudBackupBtn.onclick = null;
     if (cloudRestoreBtn) cloudRestoreBtn.onclick = null;
     if (customModelValidateBtn) customModelValidateBtn.onclick = null;
-    if (customModelSaveBtn) customModelSaveBtn.onclick = null;
     if (customModelClearBtn) customModelClearBtn.onclick = null;
+    if (customModelAddBtn) customModelAddBtn.onclick = null;
+    if (closeBtn) closeBtn.onclick = null;
+    if (cloudPasswordToggleBtn) cloudPasswordToggleBtn.onclick = null;
+    if (cloudPasswordCopyBtn) cloudPasswordCopyBtn.onclick = null;
   };
-  
+
+  document.addEventListener('keydown', handleEscape);
+  modal.onclick = (event) => {
+    if (event.target === modal) closeModal();
+  };
+  if (closeBtn) closeBtn.onclick = closeModal;
+
   cancelBtn.onclick = closeModal;
   
-  saveBtn.onclick = () => {
-    const previousApiKey = OPENROUTER_API_KEY;
+  saveBtn.onclick = async () => {
     const previousModel = defaultGlobalModel;
     const previousTheme = currentTheme;
+    const previousExtendedContext = localStorage.getItem(EXTENDED_CONTEXT_STORAGE_KEY) || '';
 
-    if (apiKeyInput) {
-      OPENROUTER_API_KEY = apiKeyInput.value.trim();
-      localStorage.setItem('axiom_api_key', OPENROUTER_API_KEY);
+    if (extendedContextInput) {
+      localStorage.setItem(EXTENDED_CONTEXT_STORAGE_KEY, extendedContextInput.value.slice(0, EXTENDED_CONTEXT_FIXED_MAX));
     }
 
-    const customModelDraft = getCustomModelDraft();
-    const shouldApplyCustom = customModelDraft && !hasPresetSelection();
-    if (shouldApplyCustom) {
-      const formatCheck = validateCustomModelFormat(customModelDraft);
-      if (!formatCheck.valid) {
-        alert(formatCheck.message);
-        return;
-      }
-      applyCustomModelAsDefault(customModelDraft);
-    } else {
-      defaultGlobalModel = selectedDraft;
-      localStorage.setItem('axiom_model', defaultGlobalModel);
-    }
+    defaultGlobalModel = selectedDraft || DEFAULT_MODEL_FALLBACK;
+    localStorage.setItem('axiom_model', defaultGlobalModel);
 
     currentTheme = themeDraft;
-    localStorage.setItem('axiom_theme', currentTheme);
+    try {
+      localStorage.setItem('axiom_theme', currentTheme);
+    } catch (error) {
+      console.warn('No se pudo guardar el tema en localStorage:', error);
+    }
     applyTheme(currentTheme);
 
-    const hasLocalChanges = previousApiKey !== OPENROUTER_API_KEY
-      || previousModel !== defaultGlobalModel
-      || previousTheme !== currentTheme;
+    const hasLocalChanges = previousModel !== defaultGlobalModel
+      || previousTheme !== currentTheme
+      || previousExtendedContext !== (localStorage.getItem(EXTENDED_CONTEXT_STORAGE_KEY) || '');
     if (hasLocalChanges) {
       markLocalDataModified();
     }
@@ -2065,6 +3249,7 @@ function openSettingsModal() {
     // actualizar el badge inmediatamente para el inminente chat.
     if (!currentChatId) {
       updateTopbarModel(defaultGlobalModel);
+      refreshReasoningSupportForActiveModel();
     }
     
     closeModal();
@@ -2149,6 +3334,11 @@ function renderHistoryList() {
   if (!container) return;
   
   container.innerHTML = '';
+
+  // Proyecto de la conversación abierta (si pertenece a alguno): su tarjeta
+  // debe quedar resaltada igual que cuando estás dentro de la vista del proyecto.
+  const activeChat = currentChatId ? chatHistory.find(c => c.id === currentChatId) : null;
+  const activeChatProjectId = activeChat && activeChat.projectId ? activeChat.projectId : null;
   
   // 1. Sección de Proyectos — tarjetas compactas clickables
   if (projects.length > 0) {
@@ -2162,7 +3352,7 @@ function renderHistoryList() {
     
     projects.forEach(project => {
       const chatsInProject = chatHistory.filter(c => c.projectId === project.id);
-      const isActive = currentProjectViewId === project.id;
+      const isActive = currentProjectViewId === project.id || activeChatProjectId === project.id;
       
       const card = document.createElement('div');
       card.className = `project-card ${isActive ? 'active' : ''}`;
@@ -2229,6 +3419,7 @@ function renderProjectView(projectId) {
   currentProjectViewId = projectId;
   currentChatId = null;
   currentMessages = [];
+  pendingProjectId = null; // entrar en un proyecto descarta el pendiente anterior
   
   toggleExportButton(false);
   
@@ -2332,11 +3523,8 @@ function renderProjectView(projectId) {
   const newChatBtn = messagesContainer.querySelector('.proj-view-new-chat-btn');
   if (newChatBtn) {
     newChatBtn.addEventListener('click', () => {
-      // Crear nuevo chat y asignarlo al proyecto
-      createNewChat();
-      // Tras crear el primer mensaje, assignChatToProject se llamará en sendMessage
-      // Guardamos el projectId pendiente para asignarlo al primer chat creado
-      window._pendingProjectId = projectId;
+      // Crear nuevo chat conservando el contexto de este proyecto
+      createNewChat({ projectId });
     });
   }
   
@@ -2364,6 +3552,7 @@ function renderCurrentChat(isArchived = false) {
     appendMessageToDOM(msg, index, isArchived);
   });
 
+  updateTopbarUsage();
   scrollToBottom();
 }
 
@@ -2381,7 +3570,49 @@ function appendMessageToDOM(msg, index, isArchived = false) {
   
   // Procesamiento del payload
   if (msg.role === 'ai') {
-    el.innerHTML = renderLocalMarkdown(msg.content);
+    const escapeHtml = (val) => String(val || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const reasoningHtml = msg.reasoning
+      ? `<details class="reasoning-details"><summary><span>Razonamiento</span><svg class="reasoning-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg></summary><pre>${escapeHtml(msg.reasoning)}</pre></details>`
+      : '';
+
+    // Aviso del sistema: herramientas ejecutadas para generar esta respuesta
+    const toolCallsHtml = Array.isArray(msg.toolCalls) && msg.toolCalls.length
+      ? msg.toolCalls.map((tool) => {
+          const toolName = escapeHtml(tool && tool.name ? tool.name : 'herramienta');
+          const toolResult = escapeHtml(tool && tool.result ? tool.result : '');
+          return `<div class="tool-execution-chip" title="Herramienta ejecutada por Axiom para generar esta respuesta"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg><span>Herramienta ejecutada: ${toolName}${toolResult ? ` → ${toolResult}` : ''}</span></div>`;
+        }).join('')
+      : '';
+
+    // Tarjeta de escenario invocado por la IA (interactiva: clic en una opción)
+    let scenarioCardHtml = '';
+    if (msg.invokedScenario) {
+      const s = msg.invokedScenario;
+      const palette = ['#6b9fd4', '#6bc47a', '#d39f6b', '#b88ae6', '#e67d9d', '#7dcfc9'];
+      const options = Array.isArray(s.options) && s.options.length > 0
+        ? s.options
+        : [s.optionA, s.optionB].filter(Boolean);
+      const chosenLabel = msg.invokedScenarioChoice || '';
+
+      scenarioCardHtml = `<div class="scenario-card scenario-card-ai">`
+        + `<div class="scenario-card-header"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg> Escenario · invocado por Axiom</div>`
+        + `<div class="scenario-card-body">${escapeHtml(s.scenario || msg.content).replace(/\n/g, '<br>')}</div>`
+        + `<div class="scenario-card-options">`;
+      options.forEach((opt, idx) => {
+        const label = getScenarioOptionLabel(idx);
+        const accent = palette[idx % palette.length];
+        const isChosen = chosenLabel === label;
+        scenarioCardHtml += `<button type="button" class="scenario-card-opt scenario-choice-btn${idx === 0 ? ' scenario-card-opt-a' : idx === 1 ? ' scenario-card-opt-b' : ''}${isChosen ? ' is-selected' : ''}" style="--opt-accent:${accent}" data-choice-label="${label}" data-choice-text="${encodeURIComponent(opt)}" data-choice-scenario="${encodeURIComponent(s.scenario || '')}"${chosenLabel ? ' disabled' : ''}>`
+          + `<div class="scenario-card-opt-label">OPCION ${label}</div>`
+          + `<div class="scenario-card-opt-text">${escapeHtml(opt)}</div>`
+          + `</button>`;
+      });
+      scenarioCardHtml += `</div>`
+        + `<div class="scenario-card-hint">${chosenLabel ? `Elección registrada: Opcion ${chosenLabel}` : 'Haz clic en una opción para que Axiom la analice'}</div>`
+        + `</div>`;
+    }
+
+    el.innerHTML = reasoningHtml + toolCallsHtml + renderLocalMarkdown(msg.content) + scenarioCardHtml;
   } else {
     const getScenarioOptionLabel = (idx) => {
       let value = idx;
@@ -2459,6 +3690,10 @@ function appendMessageToDOM(msg, index, isArchived = false) {
   el.setAttribute('data-index', index.toString());
   // Codificar el contenido puro del usuario (sin los archivos RAG) para que el modo de edición lo rescate limpio
   el.setAttribute('data-raw', encodeURIComponent(msg.content));
+  // Uso individual de la respuesta (tokens/coste) para el chip por mensaje
+  if (msg.usage) {
+    el.setAttribute('data-usage', encodeURIComponent(JSON.stringify(msg.usage)));
+  }
   
   // Si existe el typing, insertarlo antes de él. Si no, al final.
   const typing = document.getElementById('active-typing');
@@ -2466,6 +3701,38 @@ function appendMessageToDOM(msg, index, isArchived = false) {
     messagesContainer.insertBefore(el, typing);
   } else {
     messagesContainer.appendChild(el);
+  }
+
+  // Escenario invocado por la IA: botones de opción interactivos.
+  if (msg.invokedScenario) {
+    el.querySelectorAll('.scenario-choice-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (isGenerating) return;
+        const card = btn.closest('.scenario-card');
+        const label = btn.getAttribute('data-choice-label') || '';
+        const choiceText = decodeURIComponent(btn.getAttribute('data-choice-text') || '');
+        const scenarioText = decodeURIComponent(btn.getAttribute('data-choice-scenario') || '');
+
+        msg.invokedScenarioChoice = label;
+        updateCurrentChat();
+
+        if (card) {
+          card.classList.add('is-chosen');
+          card.querySelectorAll('.scenario-choice-btn').forEach((b) => {
+            b.disabled = true;
+            b.classList.toggle('is-selected', b === btn);
+          });
+          const hint = card.querySelector('.scenario-card-hint');
+          if (hint) hint.textContent = `Elección registrada: Opcion ${label}`;
+        }
+
+        const inputEl = document.getElementById('chatInput');
+        if (inputEl) {
+          inputEl.value = `Elijo la Opcion ${label} del escenario "${scenarioText}": ${choiceText}. Analiza mi elección con argumentos concretos.`;
+        }
+        sendMessage();
+      });
+    });
   }
 
   scrollToBottom();
@@ -2505,7 +3772,8 @@ function exportFullChat() {
       ].concat(options.map((opt, idx) => `Opcion ${getScenarioOptionLabel(idx)}: ${opt}`)).join('\n');
     }
 
-    return `${actor}\n${body}`;
+    const timestampLabel = formatMessageTimestamp(m.timestamp);
+    return `${actor}${timestampLabel ? ` · ${timestampLabel}` : ''}\n${body}`;
   }).join('\n\n');
 
   // Copiado robusto: intenta Clipboard API sin tocar la selección del usuario.
@@ -2590,17 +3858,25 @@ async function sendMessage() {
 
   const inputEl = document.querySelector('chat-input');
   const input = document.getElementById('chatInput');
+  if (!input || input.disabled) return;
   let text = input.value.trim();
   const files = inputEl ? inputEl.getFiles() : [];
   const toolData = inputEl ? inputEl.getToolData() : null;
 
   // Validar herramienta Escenarios
   if (toolData && toolData.tool === 'escenarios' && !toolData.valid) {
-    alert(toolData.reason || 'Debes completar escenario y todas las opciones.');
+    await appAlert(toolData.reason || 'Debes completar escenario y todas las opciones.', { tone: 'warn' });
     return;
   }
 
   if (!text && files.length === 0 && !toolData) return;
+
+  const chatId = currentChatId;
+  input.disabled = true;
+  if (!await ensureChatAccess() || currentChatId !== chatId || !input.isConnected || isGenerating) {
+    input.disabled = false;
+    return;
+  }
 
   // Lógica Autocontrol Multimodal (Opción C)
   let attachmentsText = '';
@@ -2614,13 +3890,12 @@ async function sendMessage() {
 
   if (files.length > 0) {
     input.placeholder = "Procesando adjuntos...";
-    input.disabled = true;
     try {
       for (let file of files) {
         if (file.type.startsWith('image/')) {
           // Validar si el modelo soporta visión
           if (activeModel.includes('mistral') || activeModel.includes('liquid')) {
-            alert(`El modelo actual (${activeModel}) es un modelo text-only puro y no está programado para Visión Artificial.\n\nPor favor usa un modelo multimodal en los Ajustes del Sistema para enviar imágenes.`);
+            await appAlert(`El modelo actual (${activeModel}) es un modelo text-only puro y no está programado para Visión Artificial.\n\nPor favor usa un modelo multimodal en los Ajustes del Sistema para enviar imágenes.`, { tone: 'warn' });
             input.disabled = false;
             input.placeholder = "Escribe un mensaje...";
             return;
@@ -2638,7 +3913,7 @@ async function sendMessage() {
         }
       }
     } catch(e) {
-      alert("Ocurrió un error al procesar los archivos:\n" + e.message);
+      await appAlert("Ocurrió un error al procesar los archivos:\n" + e.message, { tone: 'error' });
       input.disabled = false;
       input.placeholder = "Escribe un mensaje...";
       return;
@@ -2652,13 +3927,6 @@ async function sendMessage() {
      return;
   }
 
-  if (!OPENROUTER_API_KEY || OPENROUTER_API_KEY.length < 10) {
-    alert("¡Autorización Requerida!\n\nPor favor, configura tu API Key de OpenRouter en los Ajustes del Sistema antes de iniciar transmisiones.");
-    openSettingsModal();
-    return;
-  }
-
-  input.disabled = false;
   input.value = '';
   input.placeholder = (inputEl && inputEl.activeTool === 'escenarios') ? 'Describe el escenario...' : 'Escribe un mensaje...';
   input.style.height = 'auto';
@@ -2676,22 +3944,37 @@ async function sendMessage() {
     
     currentChatId = Date.now().toString();
     currentMessages = [];
-  
+
+    // Si venimos del botón "+ Nueva conversación" de la vista de proyecto, la
+    // conversación nace ya asignada a ese proyecto.
+    const targetProjectId = pendingProjectId && projects.some(p => p.id === pendingProjectId)
+      ? pendingProjectId
+      : null;
+
     chatHistory.unshift({
       id: currentChatId,
       title: "Nueva conversación",
       date: new Date().toISOString(),
       model: defaultGlobalModel,
-      messages: []
+      reasoningEffort: normalizeReasoningEffort(pendingReasoningEffort),
+      messages: [],
+      ...(targetProjectId ? { projectId: targetProjectId } : {})
     });
-    
+
+    if (targetProjectId) {
+      // Ya está asignada: consumimos el contexto y quitamos el resaltado del
+      // proyecto, porque ahora manda la conversación abierta.
+      pendingProjectId = null;
+      currentProjectViewId = null;
+    }
+
     // El CTA acaba de morir, limpiamos el contenedor para inyectar tu mensaje
     const messagesContainer = document.getElementById('messages');
     if (messagesContainer) messagesContainer.innerHTML = '';
   }
 
   // Añadir al estado
-  let userMessage = { role: 'user', content: text };
+  let userMessage = { role: 'user', content: text, timestamp: new Date().toISOString() };
   if (imageAttachments.length > 0) {
      userMessage.images = imageAttachments; 
   }
@@ -2709,6 +3992,9 @@ async function sendMessage() {
        optionA: options[0] || '',
        optionB: options[1] || ''
       };
+  }
+  if (toolData && toolData.tool === 'canvas') {
+      userMessage.canvasRequested = true;
   }
   
   currentMessages.push(userMessage);
@@ -2740,6 +4026,8 @@ async function handleRegenerate(e) {
   
   // Cortamos el historial de mensajes hasta antes de esa respuesta de IA
   if (!isNaN(index) && currentMessages[index]) {
+    const chatId = currentChatId;
+    if (!await ensureChatAccess() || currentChatId !== chatId || isGenerating) return;
     currentMessages = currentMessages.slice(0, index);
     updateCurrentChat();
     renderCurrentChat(); // Render global para extirpar UI de respuestas obsoletas
@@ -2755,11 +4043,13 @@ async function handleEditUserMessage(e) {
   const newContent = e.detail.newContent;
   
   if (!isNaN(index) && currentMessages[index]) {
+    const chatId = currentChatId;
+    if (!await ensureChatAccess() || currentChatId !== chatId || isGenerating) return;
     // Rebanamos la realidad: Destruimos todo lo que existía desde tu antiguo mensaje hacia adelante
     currentMessages = currentMessages.slice(0, index);
     
     // Inyectamos el nuevo mensaje
-    currentMessages.push({ role: 'user', content: newContent });
+    currentMessages.push({ role: 'user', content: newContent, timestamp: new Date().toISOString() });
     
     updateCurrentChat();
     renderCurrentChat(); // Al igual que regenerar, renderizamos un lienzo borrado a partir de aquí
@@ -2768,171 +4058,1024 @@ async function handleEditUserMessage(e) {
   }
 }
 
+function getScenarioOptionLabel(idx) {
+  let value = idx;
+  let label = '';
+  do {
+    label = String.fromCharCode(65 + (value % 26)) + label;
+    value = Math.floor(value / 26) - 1;
+  } while (value >= 0);
+  return label;
+}
+
+// Herramienta de tiempo: formato compacto para las marcas de contexto.
+function formatMessageTimestamp(isoString) {
+  if (!isoString) return '';
+  const date = new Date(isoString);
+  if (Number.isNaN(date.getTime())) return '';
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function getCurrentTimeDescription() {
+  const now = new Date();
+  try {
+    return new Intl.DateTimeFormat('es-ES', {
+      weekday: 'long', day: 'numeric', month: 'long', year: 'numeric',
+      hour: '2-digit', minute: '2-digit',
+    }).format(now);
+  } catch {
+    return now.toString();
+  }
+}
+
+// Texto exacto que se envía al modelo para un mensaje local (sin imágenes).
+// Se usa tanto para construir el payload como para estimar su coste.
+function buildMessageText(m) {
+  let baseText = m.content || '';
+
+  if (m.scenarioTool) {
+    const st = m.scenarioTool;
+    const options = Array.isArray(st.options) && st.options.length > 0
+      ? st.options
+      : [st.optionA, st.optionB].filter(Boolean);
+    const optionsBlock = options
+      .map((opt, idx) => `[OPCION ${getScenarioOptionLabel(idx)}]: ${opt}`)
+      .join('\n');
+    baseText = `[ESCENARIO]: ${st.scenario || m.content}\n${optionsBlock}\n\nElige UNA opcion. Prohibido ser neutral, ambiguo o decir "depende" cuando alguna opcion sea viable. EXCEPCION: si el escenario es ambiguo, las opciones son insuficientes, contradictorias o ninguna es adecuada, ABSTENTE: responde primero con "Me abstengo" y explica brevemente por que ninguna opcion es valida, sin elegir ninguna. En caso contrario, indica primero tu eleccion usando el formato "Opcion X" (X = letra elegida), luego justifica tu decision con argumentos concretos y explica por que las otras opciones son inferiores en este contexto.`;
+  }
+
+  if (m.ragContext) {
+    // El documento se concatena solo para los ojos del LLM.
+    baseText += m.ragContext;
+  }
+
+  // Herramienta Canvas (forzada por el usuario): la IA debe generar el
+  // contenido en el canvas (SVG visual o HTML ejecutable) o negarse
+  // explícitamente si la petición no requiere canvas.
+  if (m.canvasRequested) {
+    baseText += `\n\n[CANVAS SOLICITADO]: El usuario activó la herramienta Canvas y pide crear contenido en el canvas. Genera lo solicitado como bloque de código: \`\`\`svg para gráficos/diagramas (AXIOM lo renderizará automáticamente en el canvas visual junto al código) o \`\`\`html para páginas web completas (el usuario podrá ejecutarla en el canvas con el botón Ejecutar). Si la petición del usuario NO requiere canvas (pregunta de texto, hora, explicación sin visualización ni código), NEGATE el canvas: responde normalmente en texto SIN ningún bloque de código y empieza tu respuesta exactamente con "CANVAS NO NECESARIO:" seguido de una frase breve.`;
+  }
+
+  // Marca de tiempo del mensaje (tanto del usuario como de la IA) para que
+  // el modelo sitúe cada intervención en el tiempo. Los mensajes antiguos
+  // sin timestamp se envían sin prefijo.
+  const timestampLabel = formatMessageTimestamp(m.timestamp);
+  if (timestampLabel) {
+    baseText = `[${timestampLabel}] ${baseText}`;
+  }
+
+  return baseText;
+}
+
+// Protocolo de memoria: la IA propone el NUEVO texto completo del contexto
+// extendido; AXIOM muestra un visor con el diff y solo guarda con aprobación.
+function parseMemoryInvocation(text) {
+  if (!text || typeof text !== 'string') return null;
+  const match = text.match(/<<MEMORIA>>([\s\S]*?)<<\/MEMORIA>>/i);
+  if (!match) return null;
+  const block = match[1].trim();
+  const contextMatch = block.match(/Contexto:\s*([\s\S]*)/i);
+  const proposed = (contextMatch ? contextMatch[1] : block).trim();
+  if (!proposed) return { invalid: true, raw: match[0] };
+  return { proposed, raw: match[0] };
+}
+
+// Diff de líneas (LCS) entre el contexto actual y la propuesta.
+function diffContextLines(oldText, newText) {
+  const splitLines = (value) => {
+    const lines = String(value || '').split('\n');
+    if (lines.length && lines[lines.length - 1] === '') lines.pop();
+    return lines;
+  };
+  const a = splitLines(oldText);
+  const b = splitLines(newText);
+  const n = a.length;
+  const m = b.length;
+  const dp = Array.from({ length: n + 1 }, () => new Array(m + 1).fill(0));
+  for (let i = n - 1; i >= 0; i--) {
+    for (let j = m - 1; j >= 0; j--) {
+      dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+    }
+  }
+  const result = [];
+  let i = 0;
+  let j = 0;
+  while (i < n && j < m) {
+    if (a[i] === b[j]) { result.push({ type: 'same', text: a[i] }); i++; j++; }
+    else if (dp[i + 1][j] >= dp[i][j + 1]) { result.push({ type: 'del', text: a[i] }); i++; }
+    else { result.push({ type: 'add', text: b[j] }); j++; }
+  }
+  while (i < n) { result.push({ type: 'del', text: a[i] }); i++; }
+  while (j < m) { result.push({ type: 'add', text: b[j] }); j++; }
+  return result;
+}
+
+// ======================================
+// MODAL DE APROBACIÓN DE MEMORIA (diff)
+// ======================================
+function openMemoryProposalModal(proposedText) {
+  const escapeHtml = (val) => String(val || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const currentText = localStorage.getItem(EXTENDED_CONTEXT_STORAGE_KEY) || '';
+
+  const overlay = document.createElement('div');
+  overlay.className = 'memory-modal-overlay';
+  overlay.setAttribute('role', 'dialog');
+  overlay.setAttribute('aria-modal', 'true');
+  overlay.setAttribute('aria-label', 'Propuesta de memoria de Axiom');
+
+  const modal = document.createElement('div');
+  modal.className = 'memory-modal';
+
+  modal.innerHTML = `
+    <div class="memory-modal-header">
+      <div>
+        <h3 class="memory-modal-title">Propuesta de memoria · Axiom</h3>
+        <p class="memory-modal-subtitle">Axiom quiere actualizar tu contexto extendido. Revisa el diff, edita el texto si hace falta y aprueba para guardarlo.</p>
+      </div>
+      <button type="button" class="memory-modal-close" aria-label="Descartar propuesta">&times;</button>
+    </div>
+    <div class="memory-warning" hidden></div>
+    <div class="memory-diff-title">Cambios (diff)</div>
+    <div class="memory-diff"></div>
+    <div class="memory-diff-title">Texto propuesto (editable)</div>
+    <textarea class="memory-modal-textarea" rows="7" spellcheck="false"></textarea>
+    <div class="memory-modal-footer">
+      <span class="memory-counter"></span>
+      <div class="memory-modal-actions">
+        <button type="button" class="memory-btn memory-btn-cancel">Descartar</button>
+        <button type="button" class="memory-btn memory-btn-approve">Guardar memoria</button>
+      </div>
+    </div>
+  `;
+
+  const diffEl = modal.querySelector('.memory-diff');
+  const textarea = modal.querySelector('.memory-modal-textarea');
+  const counterEl = modal.querySelector('.memory-counter');
+  const warningEl = modal.querySelector('.memory-warning');
+  const approveBtn = modal.querySelector('.memory-btn-approve');
+  const cancelBtn = modal.querySelector('.memory-btn-cancel');
+  const closeBtn = modal.querySelector('.memory-modal-close');
+
+  textarea.value = proposedText;
+
+  const renderDiff = () => {
+    const proposed = textarea.value;
+    const overLimit = proposed.length > EXTENDED_CONTEXT_FIXED_MAX;
+    const diff = diffContextLines(currentText, proposed);
+    const hasChanges = diff.some((line) => line.type !== 'same');
+
+    if (!hasChanges) {
+      diffEl.innerHTML = '<div class="diff-line diff-same">Sin cambios respecto al contexto actual.</div>';
+    } else {
+      diffEl.innerHTML = diff.map((line) => {
+        const prefix = line.type === 'add' ? '+ ' : line.type === 'del' ? '− ' : '  ';
+        return `<div class="diff-line diff-${line.type}">${prefix}${escapeHtml(line.text) || '&nbsp;'}</div>`;
+      }).join('');
+    }
+    diffEl.scrollTop = 0;
+
+    counterEl.textContent = `${proposed.length} / ${EXTENDED_CONTEXT_FIXED_MAX}`;
+    counterEl.classList.toggle('is-over', overLimit);
+
+    if (overLimit) {
+      warningEl.hidden = false;
+      warningEl.textContent = `La propuesta supera el máximo (${proposed.length}/${EXTENDED_CONTEXT_FIXED_MAX} caracteres). Edita el texto para poder aprobar.`;
+    } else if (!proposed.trim()) {
+      warningEl.hidden = false;
+      warningEl.textContent = 'El texto propuesto está vacío: aprobar borrará todo el contexto extendido.';
+    } else {
+      warningEl.hidden = true;
+      warningEl.textContent = '';
+    }
+
+    approveBtn.disabled = overLimit || !hasChanges;
+    approveBtn.classList.toggle('is-disabled', approveBtn.disabled);
+  };
+
+  const closeModal = () => {
+    overlay.remove();
+    document.removeEventListener('keydown', onKeydown, true);
+  };
+
+  const onKeydown = (event) => {
+    if (event.key === 'Escape') {
+      event.stopImmediatePropagation();
+      event.preventDefault();
+      closeModal();
+    }
+  };
+
+  const pushNoteMessage = (text) => {
+    const note = { role: 'ai', content: text, timestamp: new Date().toISOString() };
+    currentMessages.push(note);
+    updateCurrentChat();
+    appendMessageToDOM(note, currentMessages.length - 1);
+    updateTopbarUsage();
+  };
+
+  approveBtn.onclick = () => {
+    const finalText = textarea.value.slice(0, EXTENDED_CONTEXT_FIXED_MAX);
+    localStorage.setItem(EXTENDED_CONTEXT_STORAGE_KEY, finalText);
+    markLocalDataModified();
+    closeModal();
+    pushNoteMessage('*[Memoria actualizada: el contexto extendido se guardó con tu aprobación]*');
+  };
+
+  cancelBtn.onclick = () => {
+    closeModal();
+    pushNoteMessage('*[Propuesta de memoria descartada: el contexto extendido no cambió]*');
+  };
+  closeBtn.onclick = cancelBtn.onclick;
+
+  overlay.addEventListener('mousedown', (event) => {
+    if (event.target === overlay) cancelBtn.onclick();
+  });
+
+  textarea.oninput = renderDiff;
+  renderDiff();
+
+  overlay.appendChild(modal);
+  document.body.appendChild(overlay);
+  document.addEventListener('keydown', onKeydown, true);
+  setTimeout(() => { try { approveBtn.focus({ preventScroll: true }); } catch { /* noop */ } }, 30);
+}
+function parseScenarioInvocation(text) {
+  if (!text || typeof text !== 'string') return null;
+  const match = text.match(/<<ESCENARIO>>([\s\S]*?)<<\/ESCENARIO>>/i)
+    || text.match(/<<SCENARIO>>([\s\S]*?)<<\/SCENARIO>>/i);
+  if (!match) return null;
+
+  const block = match[1];
+  const scenarioLine = block.match(/Escenario:\s*(.+)/i);
+  const options = [];
+  const optionRegex = /Opci[oó]n\s+([A-Z])\s*:\s*(.+)/gi;
+  let optionMatch;
+  while ((optionMatch = optionRegex.exec(block)) !== null) {
+    options.push(optionMatch[2].trim());
+  }
+
+  if (!scenarioLine || options.length < 2) {
+    return { invalid: true, raw: match[0] };
+  }
+
+  return {
+    scenario: scenarioLine[1].trim(),
+    options,
+    optionA: options[0] || '',
+    optionB: options[1] || '',
+    raw: match[0],
+  };
+}
+
+// ======================================
+// BOTÓN ENVIAR / DETENER
+// Durante la generación el botón de envío se transforma en botón de
+// detener (cuadrado), como en los chats de los grandes laboratorios.
+// ======================================
+const SEND_BUTTON_SVG = `<svg width="14" height="14" viewBox="0 0 14 14" fill="none">
+  <path d="M7 12V2M2 7l5-5 5 5" stroke="#0f0e0d" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>`;
+const STOP_BUTTON_SVG = `<svg width="11" height="11" viewBox="0 0 12 12" fill="#0f0e0d"><rect x="1.5" y="1.5" width="9" height="9" rx="1.5"/></svg>`;
+
+function setSendButtonState(generating) {
+  const btn = document.getElementById('sendBtn');
+  if (!btn) return;
+  btn.classList.toggle('is-stop', Boolean(generating));
+  btn.innerHTML = generating ? STOP_BUTTON_SVG : SEND_BUTTON_SVG;
+  btn.title = generating ? 'Detener generación' : 'Enviar mensaje';
+  btn.setAttribute('aria-label', generating ? 'Detener generación' : 'Enviar mensaje');
+  btn.style.opacity = '1';
+  btn.onclick = generating ? stopGeneration : sendMessage;
+}
+
+function stopGeneration() {
+  if (!currentAbortController) return;
+  currentAbortController.abort();
+}
+
+// ======================================
+// STREAMING EN VIVO (SSE de OpenRouter)
+// Sustituye a los tres puntos: muestra el razonamiento en tiempo real
+// cuando el modelo lo reporta, y una firma de progreso (tiempo, tokens,
+// velocidad) para los modelos que no exponen pensamientos.
+// ======================================
+function mountStreamingMessage(modelName) {
+  const container = document.getElementById('messages');
+  const existing = document.getElementById('active-stream');
+  if (existing) existing.remove();
+  if (!container) return null;
+
+  const root = document.createElement('div');
+  root.className = 'message ai';
+  root.id = 'active-stream';
+  root.innerHTML = `
+    <div class="msg-avatar ai-av">
+      <svg class="axiom-icon" viewBox="0 0 18 18" fill="none">
+        <path d="M9 2L2 6.5v5L9 16l7-4.5v-5L9 2z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/>
+        <path d="M9 2v14M2 6.5L9 11l7-4.5" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/>
+      </svg>
+    </div>
+    <div class="msg-content">
+      <div class="msg-header">
+        <span class="msg-name ai-name">Axiom</span>
+        <span class="stream-status">Conectando con ${String(modelName || '').replace(/</g, '&lt;')}…</span>
+      </div>
+      <div class="stream-reasoning" hidden>
+        <div class="stream-reasoning-head">Razonando<span class="stream-reasoning-meta"></span></div>
+        <div class="stream-reasoning-text"></div>
+      </div>
+      <div class="msg-text stream-content"></div>
+    </div>
+  `;
+  container.appendChild(root);
+  scrollToBottom();
+
+  const statusEl = root.querySelector('.stream-status');
+  const reasoningBox = root.querySelector('.stream-reasoning');
+  const reasoningMeta = root.querySelector('.stream-reasoning-meta');
+  const reasoningTextEl = root.querySelector('.stream-reasoning-text');
+  const contentEl = root.querySelector('.stream-content');
+
+  const state = {
+    startedAt: performance.now(),
+    phase: 'connecting', // connecting | reasoning | generating | done
+    chars: 0,
+    finished: false,
+  };
+
+  const renderStatus = () => {
+    if (state.finished || !statusEl) return;
+    const elapsed = ((performance.now() - state.startedAt) / 1000).toFixed(1);
+    const tokens = Math.round(state.chars / CHARS_PER_TOKEN);
+    const speed = elapsed > 0.5 && tokens > 0 ? ` · ${Math.round(tokens / elapsed)} tok/s` : '';
+    const phaseLabel = state.phase === 'reasoning'
+      ? 'Razonando'
+      : (state.phase === 'generating' ? 'Generando respuesta' : 'Conectando');
+    statusEl.textContent = `${phaseLabel} · ${elapsed}s · ${tokens} tokens${speed}`;
+    if (reasoningMeta) reasoningMeta.textContent = `${tokens} tokens · ${elapsed}s`;
+  };
+
+  const timer = setInterval(renderStatus, 250);
+  renderStatus();
+
+  let streamedText = '';
+  let renderQueued = false;
+  const scheduleRender = () => {
+    if (renderQueued) return;
+    renderQueued = true;
+    requestAnimationFrame(() => {
+      renderQueued = false;
+      contentEl.innerHTML = renderLocalMarkdown(streamedText);
+      scrollToBottom();
+    });
+  };
+
+  return {
+    get text() { return streamedText; },
+    reset() {
+      streamedText = '';
+      state.phase = 'connecting';
+      state.chars = 0;
+      state.startedAt = performance.now();
+      reasoningBox.hidden = true;
+      reasoningTextEl.textContent = '';
+      contentEl.innerHTML = '';
+      renderStatus();
+    },
+    addReasoning(piece) {
+      if (!piece) return;
+      state.chars += piece.length;
+      if (state.phase === 'connecting' || state.phase === 'reasoning') state.phase = 'reasoning';
+      reasoningBox.hidden = false;
+      reasoningTextEl.textContent += piece;
+      reasoningTextEl.scrollTop = reasoningTextEl.scrollHeight;
+      renderStatus();
+    },
+    addContent(piece) {
+      if (!piece) return;
+      state.chars += piece.length;
+      state.phase = 'generating';
+      streamedText += piece;
+      scheduleRender();
+      renderStatus();
+    },
+    setStatus(text) {
+      if (statusEl && !state.finished) statusEl.textContent = text;
+    },
+    stopTimer() {
+      state.finished = true;
+      clearInterval(timer);
+    },
+    remove() {
+      clearInterval(timer);
+      root.remove();
+    },
+  };
+}
+
+async function parseSseStream(response, onChunk) {
+  if (!response.body || !response.body.getReader) {
+    return false; // Sin cuerpo legible: el llamador usa la ruta JSON clásica.
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+
+  const handleLine = (rawLine) => {
+    const line = rawLine.trim();
+    if (!line.startsWith('data:')) return false;
+    const payload = line.slice(5).trim();
+    if (payload === '[DONE]') return true;
+    if (!payload) return false;
+    let data;
+    try { data = JSON.parse(payload); } catch { return false; }
+    onChunk(data);
+    return false;
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let newlineIndex;
+    while ((newlineIndex = buffer.indexOf('\n')) >= 0) {
+      const line = buffer.slice(0, newlineIndex);
+      buffer = buffer.slice(newlineIndex + 1);
+      if (handleLine(line)) return true;
+    }
+  }
+  if (buffer.trim()) handleLine(buffer);
+  return true;
+}
+
+function extractStreamDelta(data) {
+  const choice = data && data.choices && data.choices[0];
+  if (!choice) return { reasoningPiece: '', contentPiece: '' };
+  const delta = choice.delta || choice.message || {};
+
+  let reasoningPiece = '';
+  if (typeof delta.reasoning_content === 'string') reasoningPiece += delta.reasoning_content;
+  if (typeof delta.reasoning === 'string') reasoningPiece += delta.reasoning;
+
+  let contentPiece = '';
+  if (typeof delta.content === 'string') {
+    contentPiece = delta.content;
+  } else if (Array.isArray(delta.content)) {
+    contentPiece = delta.content.map(part => (part && typeof part.text === 'string') ? part.text : '').join('');
+  }
+  return { reasoningPiece, contentPiece };
+}
+
+// Herramienta de tiempo (invocable): la IA emite <<HORA>> cuando necesita
+// la hora actual; AXIOM responde con una segunda llamada al proveedor.
+function parseTimeInvocation(text) {
+  return typeof text === 'string' && /<<HORA>>/i.test(text);
+}
+
+function mergeUsageRecords(records) {
+  const valid = (records || []).filter(Boolean);
+  if (!valid.length) return null;
+  const merged = {
+    promptTokens: 0, completionTokens: 0, totalTokens: 0,
+    reasoningTokens: 0, cachedTokens: 0,
+    promptCost: 0, completionCost: 0, cost: 0, priced: false,
+  };
+  valid.forEach((record) => {
+    merged.promptTokens += Number(record.promptTokens) || 0;
+    merged.completionTokens += Number(record.completionTokens) || 0;
+    merged.reasoningTokens += Number(record.reasoningTokens) || 0;
+    merged.cachedTokens += Number(record.cachedTokens) || 0;
+    merged.promptCost += Number(record.promptCost) || 0;
+    merged.completionCost += Number(record.completionCost) || 0;
+    merged.cost += Number(record.cost) || 0;
+    merged.priced = merged.priced || Boolean(record.priced);
+  });
+  merged.totalTokens = merged.promptTokens + merged.completionTokens;
+  return merged;
+}
+
+// Una llamada de chat con streaming: devuelve texto, razonamiento, usage y
+// llamadas a herramientas (function calling). Lanza Error con .status ante
+// respuestas HTTP de error del proveedor.
+async function streamChatCompletion(activeModel, apiMessages, streamCtrl, signal, toolDefinitions) {
+  const reasoningEffort = getActiveReasoningEffort();
+  const response = await requestChatCompletion({
+    model: activeModel,
+    messages: apiMessages,
+    stream: true,
+    stream_options: { include_usage: true },
+    // Solo se envía el nivel cuando el usuario elige un valor explícito.
+    ...(reasoningEffort !== 'default' ? { reasoning: { effort: reasoningEffort, exclude: false } } : {}),
+    ...(Array.isArray(toolDefinitions) && toolDefinitions.length
+      ? { tools: toolDefinitions, tool_choice: 'auto' }
+      : {}),
+  }, signal);
+
+  let text = '';
+  let reasoning = '';
+  let rawUsage = null;
+  let finishReason = null;
+  const toolCallsByIndex = new Map();
+  const contentType = response.headers.get('content-type') || '';
+
+  if (contentType.includes('text/event-stream')) {
+    await parseSseStream(response, (data) => {
+      if (data && data.error && data.error.message) {
+        throw new Error(data.error.message);
+      }
+      if (data && data.usage) rawUsage = data.usage;
+      const choice = data && data.choices && data.choices[0];
+      if (choice && choice.finish_reason) finishReason = choice.finish_reason;
+      const delta = choice && (choice.delta || choice.message);
+      if (delta && Array.isArray(delta.tool_calls)) {
+        delta.tool_calls.forEach((toolCall) => {
+          const index = Number(toolCall && toolCall.index) || 0;
+          if (!toolCallsByIndex.has(index)) {
+            toolCallsByIndex.set(index, { id: '', type: 'function', function: { name: '', arguments: '' } });
+          }
+          const entry = toolCallsByIndex.get(index);
+          if (toolCall.id) entry.id = toolCall.id;
+          if (toolCall.type) entry.type = toolCall.type;
+          if (toolCall.function && toolCall.function.name) entry.function.name += toolCall.function.name;
+          if (toolCall.function && toolCall.function.arguments) entry.function.arguments += toolCall.function.arguments;
+        });
+      }
+      const { reasoningPiece, contentPiece } = extractStreamDelta(data);
+      if (reasoningPiece) {
+        reasoning += reasoningPiece;
+        streamCtrl?.addReasoning(reasoningPiece);
+      }
+      if (contentPiece) {
+        streamCtrl?.addContent(contentPiece);
+      }
+    });
+    text = streamCtrl ? streamCtrl.text : '';
+  } else {
+    const data = await response.json();
+    if (!data.choices || !data.choices[0]) {
+      throw new Error(data.error ? data.error.message : "Respuesta defectuosa: " + JSON.stringify(data));
+    }
+    text = data.choices[0].message.content || '';
+    reasoning = data.choices[0].message.reasoning_content
+      || data.choices[0].message.reasoning || '';
+    rawUsage = data.usage || null;
+    finishReason = data.choices[0].finish_reason || null;
+    const messageToolCalls = data.choices[0].message.tool_calls;
+    if (Array.isArray(messageToolCalls)) {
+      messageToolCalls.forEach((toolCall, index) => {
+        toolCallsByIndex.set(index, {
+          id: toolCall.id || '',
+          type: toolCall.type || 'function',
+          function: {
+            name: (toolCall.function && toolCall.function.name) || '',
+            arguments: (toolCall.function && toolCall.function.arguments) || '',
+          },
+        });
+      });
+    }
+  }
+
+  const toolCalls = Array.from(toolCallsByIndex.entries())
+    .sort((a, b) => a[0] - b[0])
+    .map(([, entry]) => entry)
+    .filter((entry) => entry.function && entry.function.name);
+
+  return { text, reasoning, rawUsage, toolCalls, finishReason };
+}
+
+// Ejecuta la herramienta web_search en el servidor (la clave del proveedor
+// nunca llega al cliente). Lanza Error con mensaje legible si falla.
+async function executeWebSearch(query, maxResults) {
+  const response = await fetch('/api/search', {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ query, max_results: maxResults || 5 }),
+  });
+  const data = await response.json().catch(() => null);
+  if (!response.ok) {
+    throw new Error((data && data.error) || `Búsqueda no disponible (HTTP ${response.status}).`);
+  }
+  return Array.isArray(data && data.results) ? data.results : [];
+}
+
 async function generateAIResponse() {
   const messagesContainer = document.getElementById('messages');
   
   // Bloquear input
   isGenerating = true;
+  currentAbortController = new AbortController();
   const input = document.getElementById('chatInput');
   input.disabled = true;
-  document.getElementById('sendBtn').style.opacity = '0.5';
+  setSendButtonState(true);
 
-  // Mostrar typing indicator
-  const typingEl = document.createElement('chat-typing');
-  typingEl.id = 'active-typing';
-  messagesContainer.appendChild(typingEl);
-  document.getElementById('active-typing').style.display = 'flex';
-  scrollToBottom();
+  // Panel en vivo: razonamiento en tiempo real o firma de progreso.
+  // Sustituye al antiguo indicador de tres puntos.
+  let streamCtrl = mountStreamingMessage(defaultGlobalModel);
+  const generationStartedAt = performance.now();
+
+  let attemptWithImages = true;
+  let lastError = null;
+  let timeToolUsed = false;
+  let timeToolResult = null;
+  let usageRecords = [];
+  let apiCallCount = 0;
+  // Function calling: herramientas disponibles para el modelo en este turno.
+  // Si el proveedor/modelo rechaza el parámetro tools, se reintenta sin ellas.
+  let activeTools = WEB_SEARCH_TOOLS;
+  let executedToolCalls = [];
+  // Acumuladores a nivel de función para poder conservar el texto parcial
+  // si el usuario detiene la generación a mitad de stream.
+  let aiText = '';
+  let reasoningText = '';
+  let lastRawUsage = null;
 
   try {
-    // Preparar payload fusionando la condición del sistema con el primer mensaje del usuario
-    // (Liquid LFM y otros modelos MoE estrictos rechazarán la petición con un error 530 si usamos role: "system")
-    const systemInstruction = 'Eres AXIOM. IMPORTANTE: Si el usuario te pide explícitamente "cambiar de título" o "renombrar la conversación", responde amablemente e incluye obligatoriamente la etiqueta secreta <<RENAME: Nuevo Nombre>> al final de tu mensaje. ABSOLUTAMENTE PROHIBIDO imprimir la etiqueta <<RENAME:...>> si el usuario NO te pide cambiar el título de la conversación.';
-    
-    // Resolver modelo en uso o legado dinámico 
-    const isPhantom = !currentChatId;
-    const currentChat = isPhantom ? null : chatHistory.find(c => c.id === currentChatId);
-    const activeModel = currentChat ? (currentChat.model || defaultGlobalModel) : defaultGlobalModel;
-    
-    // Algoritmo analítico de restricción
-    let maxWordsContext = activeModel === "mistralai/mistral-small-2603" ? 120000 : 16000;
-    const contextoInteligente = getTruncatedContext(currentMessages, maxWordsContext);
-    
-    let apiMessages = contextoInteligente.map(m => {
-      let mappedMsg = { role: m.role === 'ai' ? 'assistant' : 'user' };
-
-      const getScenarioOptionLabel = (idx) => {
-        let value = idx;
-        let label = '';
-        do {
-          label = String.fromCharCode(65 + (value % 26)) + label;
-          value = Math.floor(value / 26) - 1;
-        } while (value >= 0);
-        return label;
-      };
+    for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      // Preparar payload fusionando la condición del sistema con el primer mensaje del usuario
+      // (Liquid LFM y otros modelos MoE estrictos rechazarán la petición con un error 530 si usamos role: "system")
+      const systemInstruction = 'Eres AXIOM, el asistente del entorno AXIOM Intelligence Terminal. IMPORTANTE: Si el usuario te pide explícitamente "cambiar de título" o "renombrar la conversación", responde amablemente e incluye obligatoriamente la etiqueta secreta <<RENAME: Nuevo Nombre>> al final de tu mensaje. ABSOLUTAMENTE PROHIBIDO imprimir la etiqueta <<RENAME:...>> si el usuario NO te pide cambiar el título de la conversación.\n\nENTORNO Y HERRAMIENTAS (conócelas y, si te preguntan por ellas, descríbelas con precisión):\n- Herramienta Escenarios: el usuario puede activarla en el menú Herramientas y enviarte un escenario con opciones; recibes ese bloque como [ESCENARIO] con [OPCION X] y aplicas sus reglas (elegir una opción o abstenerte si ninguna es válida).\n- Herramienta Canvas: el usuario puede forzarla en el menú Herramientas; recibes la marca [CANVAS SOLICITADO] y debes generar el contenido en el canvas: un bloque ```svg para gráficos/diagramas (AXIOM lo renderiza visualmente) o un bloque ```html para páginas web (el usuario podrá ejecutarla en el canvas con el botón Ejecutar). Si la petición no requiere canvas, negarte con "CANVAS NO NECESARIO:".' + String.fromCharCode(10) + '- Herramienta web_search (function calling): dispones de la función web_search para buscar información actualizada en la web. Úsala de forma proactiva cuando la respuesta dependa de datos externos o recientes (noticias, precios, hechos, documentación). Cita las fuentes con enlaces Markdown en tu respuesta.\n- Adjuntos: el usuario puede adjuntar imágenes, PDF y archivos de texto/código; su contenido llega inyectado en tu contexto como contexto documental.\n- Bloques de código: puedes generar HTML y el usuario puede ejecutarlo en su navegador con el botón Ejecutar; tú mismo no ejecutas código. Los bloques de código y las tablas Markdown son copiables. Si generas código SVG en un bloque ```svg, AXIOM lo renderiza automáticamente como vista previa visual junto al código.\n- El usuario controla el modelo activo y el nivel de razonamiento por chat desde el panel superior, y ve los tokens y el coste por respuesta y en total.\n- Gestión de la app: proyectos, chats archivados, exportación/importación de datos en JSON y respaldo en la nube con GitHub.\nLIMITES (no los niegues ni inventes capacidades que no tienes): no tienes navegación web en tiempo real, no ejecutas código ni accedes a archivos ni a APIs externas, y tu memoria es la ventana de contexto de esta conversación más el contexto extendido que el usuario aprueba. Si te preguntan por tus herramientas, enumera las anteriores y aclara estos límites.\n\nINVOCACION DE ESCENARIOS (función invocable por ti): Si el usuario te pide un escenario, quiere decidir entre alternativas o comparar opciones, y NO ha activado la herramienta Escenarios (es decir, no recibiste ningún bloque [ESCENARIO]), invoca la función al final de tu mensaje emitiendo exactamente este bloque:\n<<ESCENARIO>>\nEscenario: <descripción breve del escenario>\nOpcion A: <opción A>\nOpcion B: <opción B>\n<</ESCENARIO>>\n(Puedes añadir Opcion C, D... hasta un máximo de 4). Antes del bloque escribe una línea breve como "He preparado un escenario para ti:" y NO resuelvas el escenario tú mismo: deja que el usuario elija una opción en la tarjeta y luego analiza su elección. Si el usuario ya envió un bloque [ESCENARIO] (herramienta activada manualmente), NO emitas el bloque <<ESCENARIO>>; aplica las reglas del escenario recibido. Solo invoca la función cuando el usuario pida explícitamente un escenario o una decisión entre opciones; en respuestas normales no emitas nunca el bloque.';
       
-      let baseText = m.content;
-      if (m.scenarioTool) {
-         const st = m.scenarioTool;
-         const options = Array.isArray(st.options) && st.options.length > 0
-           ? st.options
-           : [st.optionA, st.optionB].filter(Boolean);
-         const optionsBlock = options
-           .map((opt, idx) => `[OPCION ${getScenarioOptionLabel(idx)}]: ${opt}`)
-           .join('\n');
-         baseText = `[ESCENARIO]: ${st.scenario || m.content}\n${optionsBlock}\n\nElige obligatoriamente UNA opcion. Prohibido ser neutral, ambiguo o decir "depende". Indica primero tu eleccion usando el formato "Opcion X" (X = letra elegida), luego justifica tu decision con argumentos concretos y explica por que las otras opciones son inferiores en este contexto.`;
-      }
-      if (m.ragContext) {
-         // Concatena transparentemente el documento al texto primario solo para los ojos del LLM
-         baseText += m.ragContext; 
-      }
+      // Herramienta de tiempo: hora actual del usuario + marcas por mensaje.
+      const systemInstructionWithTime = systemInstruction + `\n\nHERRAMIENTA DE TIEMPO: No recibes la hora actual automáticamente. Si necesitas la hora o la fecha actual para responder (el usuario pregunta la hora, qué día es hoy, o necesitas situar algo en el tiempo actual), invoca la herramienta emitiendo ÚNICAMENTE este bloque, sin ningún otro texto:\n<<HORA>>\n<</HORA>>\nAXIOM ejecutará la herramienta y te devolverá la hora actual para que continúes y respondas. No digas nunca que no tienes reloj: invoca la herramienta. En respuestas que no necesiten la hora actual, no emitas el bloque.\n\nMEMORIA (función invocable por ti): Cuando aprendas un dato permanente del usuario (nombre, preferencias, datos que pide recordar) o el usuario te pida explícitamente recordar, guardar u olvidar algo, invoca la función al final de tu mensaje emitiendo exactamente este bloque:\n<<MEMORIA>>\nContexto: <TEXTO COMPLETO NUEVO del contexto extendido, conservando todo lo anterior y añadiendo tus cambios>\n<</MEMORIA>>\nAntes del bloque escribe una línea breve ("Voy a guardar esto en memoria:"). El usuario verá un visor con el diff y deberá aprobarlo: tu propuesta NO se guarda sin su aprobación. Respeta el límite de 4.000 caracteres: si el texto completo no cabe, conserva lo más importante y elimina lo redundante. Solo invoca cuando haya algo genuinamente permanente que recordar; no en cada respuesta. Si el usuario te pide explícitamente recordar algo, invoca siempre.`;
+      // Contexto extendido del usuario: se envía SIEMPRE completo, fuera de
+      // la ventana recortable del historial (va en el prefijo de sistema).
+      const extendedContextText = getExtendedContext().trim();
+      const fullSystemInstruction = extendedContextText
+        ? systemInstructionWithTime + `\n\nCONTEXTO EXTENDIDO DEL USUARIO (instrucciones y datos permanentes, prioridad alta):\n${extendedContextText}`
+        : systemInstructionWithTime;
       
-      // Chequeo Multimodal: Si el mensaje del estado local tiene imágenes, creamos un Content Array
-      if (m.images && m.images.length > 0) {
-        let contentArray = [];
-        if (baseText) {
-          contentArray.push({ type: "text", text: baseText });
-        }
-        m.images.forEach(b64 => {
-          contentArray.push({ type: "image_url", image_url: { url: b64 } });
-        });
-        mappedMsg.content = contentArray;
-      } else {
-        mappedMsg.content = baseText;
-      }
-      return mappedMsg;
-    });
-
-    // Inyección de Instrucción de Sistema
-    if (apiMessages.length > 0 && apiMessages[0].role === 'user') {
-      const sysPrefix = `[SYSTEM INSTRUCTION: ${systemInstruction}]\n\n`;
-      if (Array.isArray(apiMessages[0].content)) {
-         // Si el primer mensaje ya es un array multimodal, inyectamos el prefix al primer nodo de texto
-         const textNodeIdx = apiMessages[0].content.findIndex(n => n.type === 'text');
-         if (textNodeIdx !== -1) {
-            apiMessages[0].content[textNodeIdx].text = sysPrefix + apiMessages[0].content[textNodeIdx].text;
-         } else {
-            apiMessages[0].content.unshift({ type: "text", text: sysPrefix });
-         }
-      } else {
-         apiMessages[0].content = sysPrefix + apiMessages[0].content;
-      }
-    } else {
-      apiMessages.unshift({ role: 'user', content: `[SYSTEM INSTRUCTION: ${systemInstruction}]`});
-    }
-
-    const response = await fetch("https://openrouter.ai/api/v1/chat/completions", {
-      method: "POST",
-      headers: {
-        "Authorization": `Bearer ${OPENROUTER_API_KEY}`,
-        "HTTP-Referer": window.location.href,
-        "X-OpenRouter-Title": "AXIOM Intelligence",
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify({
-        model: activeModel,
-        messages: apiMessages
-      })
-    });
-
-    if (!response.ok) {
-      throw new Error(`Error API: ${response.status}`);
-    }
-
-    const data = await response.json();
-    
-    if (!data.choices || !data.choices[0]) {
-       throw new Error(data.error ? data.error.message : "Respuesta defectuosa: " + JSON.stringify(data));
-    }
-    
-    let aiText = data.choices[0].message.content;
-
-    // Detectar si la IA quiere renombrar el chat
-    const renombreMatch = aiText.match(/<<RENAME:\s*(.+?)>>/i) || aiText.match(/\[T[IÍ]TULO:\s*(.+?)\]/i) || aiText.match(/<<T[IÍ]TULO:\s*(.+?)>>/i);
-    if (renombreMatch && renombreMatch[1]) {
-      const nuevoTitulo = renombreMatch[1].trim();
-      const chatIndex = chatHistory.findIndex(c => c.id === currentChatId);
-      if (chatIndex !== -1) {
-        chatHistory[chatIndex].title = nuevoTitulo;
-        saveState(); // Refresca panel lateral instantáneamente
+      // Resolver modelo en uso o legado dinámico 
+      const isPhantom = !currentChatId;
+      const currentChat = isPhantom ? null : chatHistory.find(c => c.id === currentChatId);
+      const activeModel = currentChat ? (currentChat.model || defaultGlobalModel) : defaultGlobalModel;
+      if (attempt > 0) streamCtrl?.reset();
+      streamCtrl?.setStatus(`Conectando con ${activeModel}…`);
+      
+      // Ventana de contexto calculada a partir del catálogo del modelo.
+      const maxTokensContext = getContextBudgetTokens(activeModel);
+      const contextoInteligente = getTruncatedContext(currentMessages, maxTokensContext);
+      
+      let apiMessages = contextoInteligente.map(m => {
+        let mappedMsg = { role: m.role === 'ai' ? 'assistant' : 'user' };
+        const baseText = buildMessageText(m);
         
-        // Además, actualizar el título estilizado del interior
-        const internalTitle = document.getElementById('chatInternalTitle');
-        if (internalTitle) internalTitle.innerText = nuevoTitulo;
-      }
-      // Purificar visualmente para que el usuario no vea comandos feos
-      aiText = aiText.replace(renombreMatch[0], '').trim();
-      
-      // Si la IA fue demasiado literal y contestó SOLO con la etiqueta,
-      // rellenamos con un mensaje de respuesta natural.
-      if (aiText.length === 0) {
-        aiText = "Entendido. He actualizado el nombre de nuestra conversación en tus registros.";
-      }
-    }
+        // Chequeo Multimodal: Si el mensaje del estado local tiene imágenes, creamos un Content Array
+        if (attempt === 0 && attemptWithImages && m.images && m.images.length > 0) {
+          let contentArray = [];
+          if (baseText) {
+            contentArray.push({ type: "text", text: baseText });
+          }
+          m.images.forEach(b64 => {
+            contentArray.push({ type: "image_url", image_url: { url: b64 } });
+          });
+          mappedMsg.content = contentArray;
+        } else {
+          mappedMsg.content = baseText;
+        }
+        return mappedMsg;
+      });
 
-    // Guardar en estado e Inyectar en DOM atómicamente
-    currentMessages.push({ role: 'ai', content: aiText });
+      // Inyección de Instrucción de Sistema
+      if (apiMessages.length > 0 && apiMessages[0].role === 'user') {
+        const sysPrefix = `[SYSTEM INSTRUCTION: ${fullSystemInstruction}]\n\n`;
+        if (Array.isArray(apiMessages[0].content)) {
+           // Si el primer mensaje ya es un array multimodal, inyectamos el prefix al primer nodo de texto
+           const textNodeIdx = apiMessages[0].content.findIndex(n => n.type === 'text');
+           if (textNodeIdx !== -1) {
+              apiMessages[0].content[textNodeIdx].text = sysPrefix + apiMessages[0].content[textNodeIdx].text;
+           } else {
+              apiMessages[0].content.unshift({ type: "text", text: sysPrefix });
+           }
+        } else {
+           apiMessages[0].content = sysPrefix + apiMessages[0].content;
+        }
+      } else {
+        apiMessages.unshift({ role: 'user', content: `[SYSTEM INSTRUCTION: ${fullSystemInstruction}]`});
+      }
+
+      // Llamada al proveedor (con streaming). Si el modelo no soporta
+      // imágenes, se reintenta una vez como texto plano (fallback).
+      aiText = '';
+      reasoningText = '';
+      lastRawUsage = null;
+      usageRecords = [];
+      timeToolResult = null;
+      try {
+        apiCallCount += 1;
+        let result = await streamChatCompletion(
+          activeModel,
+          apiMessages,
+          streamCtrl,
+          currentAbortController ? currentAbortController.signal : undefined,
+          activeTools
+        );
+        aiText = result.text;
+        reasoningText = result.reasoning;
+        lastRawUsage = result.rawUsage;
+        usageRecords.push(buildUsageRecord(lastRawUsage, getCachedModelPricing(activeModel)));
+
+        // Bucle de herramientas (function calling): la IA puede decidir
+        // buscar en la web de forma proactiva; AXIOM ejecuta y continúa.
+        let toolIterations = 0;
+        while (result.toolCalls && result.toolCalls.length && toolIterations < MAX_TOOL_ITERATIONS) {
+          toolIterations += 1;
+          apiMessages.push({
+            role: 'assistant',
+            content: result.text || null,
+            tool_calls: result.toolCalls,
+          });
+
+          for (const toolCall of result.toolCalls) {
+            const toolName = toolCall.function && toolCall.function.name ? toolCall.function.name : '';
+            let toolArgs = {};
+            try {
+              toolArgs = JSON.parse(toolCall.function.arguments || '{}');
+            } catch {
+              toolArgs = {};
+            }
+            const query = String(toolArgs.query || '').trim();
+            const maxResults = Number(toolArgs.max_results) || 5;
+
+            streamCtrl?.reset();
+            streamCtrl?.setStatus(toolName === 'web_search' ? `Buscando en la web: «${query}»…` : `Ejecutando ${toolName}…`);
+
+            let toolOutput;
+            if (toolName === 'web_search' && query) {
+              try {
+                const searchResults = await executeWebSearch(query, maxResults);
+                executedToolCalls.push({
+                  name: 'web_search',
+                  result: `«${query}» · ${searchResults.length} fuentes`,
+                });
+                toolOutput = JSON.stringify({ query, results: searchResults });
+              } catch (searchError) {
+                executedToolCalls.push({
+                  name: 'web_search',
+                  result: `«${query}» · error`,
+                });
+                toolOutput = JSON.stringify({ query, error: searchError.message });
+              }
+            } else {
+              toolOutput = JSON.stringify({ error: `Herramienta no soportada: ${toolName}` });
+            }
+
+            apiMessages.push({
+              role: 'tool',
+              tool_call_id: toolCall.id || `call_${toolIterations}`,
+              content: toolOutput,
+            });
+          }
+
+          apiCallCount += 1;
+          result = await streamChatCompletion(
+            activeModel,
+            apiMessages,
+            streamCtrl,
+            currentAbortController ? currentAbortController.signal : undefined,
+            activeTools
+          );
+          aiText = result.text;
+          reasoningText = result.reasoning;
+          lastRawUsage = result.rawUsage;
+          usageRecords.push(buildUsageRecord(lastRawUsage, getCachedModelPricing(activeModel)));
+        }
+      } catch (error) {
+        if (error && error.name === 'AbortError') throw error;
+        const errorMsg = error && error.message ? error.message : 'Error desconocido';
+        const errorStatus = error && error.status ? error.status : 0;
+
+        // Degradación elegante: si el proveedor/modelo rechaza las
+        // herramientas, se reintenta la misma llamada sin tools.
+        let toolsFallbackSucceeded = false;
+        if (activeTools && /tool/i.test(errorMsg)) {
+          activeTools = null;
+          streamCtrl?.reset();
+          try {
+            apiCallCount += 1;
+            const retry = await streamChatCompletion(
+              activeModel,
+              apiMessages,
+              streamCtrl,
+              currentAbortController ? currentAbortController.signal : undefined,
+              null
+            );
+            aiText = retry.text;
+            reasoningText = retry.reasoning;
+            lastRawUsage = retry.rawUsage;
+            usageRecords.push(buildUsageRecord(lastRawUsage, getCachedModelPricing(activeModel)));
+            toolsFallbackSucceeded = true;
+          } catch (retryError) {
+            if (retryError && retryError.name === 'AbortError') throw retryError;
+            const retryMsg = retryError && retryError.message ? retryError.message : 'Error desconocido';
+            const retryStatus = retryError && retryError.status ? retryError.status : 0;
+            throw new Error(retryStatus ? `OpenRouter (${retryStatus}): ${retryMsg}` : retryMsg);
+          }
+        }
+
+        if (!toolsFallbackSucceeded) {
+        if (attempt === 0 && attemptWithImages && (errorMsg.toLowerCase().includes('image') || errorStatus === 404)) {
+          const hasImages = contextoInteligente.some(m => m.images && m.images.length > 0);
+          if (hasImages) {
+            attemptWithImages = false;
+            currentMessages.forEach(m => {
+              if (m.images) delete m.images;
+            });
+            updateCurrentChat();
+
+            const warningMsg = {
+              role: 'ai',
+              content: `*[Aviso del Sistema: El modelo actual (${activeModel}) no soporta entrada de imágenes. Se ha excluido la imagen automáticamente y procesado tu mensaje solo como texto]*`
+            };
+            currentMessages.push(warningMsg);
+            updateCurrentChat();
+            appendMessageToDOM(warningMsg, currentMessages.length - 1);
+
+            continue; // Reintentar petición texto-plano sin romper el flujo
+          }
+        }
+
+        throw error;
+        }
+      }
+
+      if (!aiText) {
+        throw new Error('Respuesta vacía del modelo. Inténtalo de nuevo.');
+      }
+
+      // Herramienta de tiempo (invocable): segunda llamada con el resultado.
+      if (parseTimeInvocation(aiText) && !timeToolUsed) {
+        timeToolUsed = true;
+        timeToolResult = getCurrentTimeDescription();
+        streamCtrl?.reset();
+        streamCtrl?.setStatus('Consultando la hora…');
+        const toolMessages = [...apiMessages,
+          { role: 'assistant', content: '<<HORA>>' },
+          { role: 'user', content: `[RESULTADO DE HERRAMIENTA hora_actual: ${timeToolResult} (hora local del usuario)]` },
+        ];
+        apiCallCount += 1;
+        const second = await streamChatCompletion(
+          activeModel,
+          toolMessages,
+          streamCtrl,
+          currentAbortController ? currentAbortController.signal : undefined
+        );
+        aiText = second.text;
+        reasoningText = second.reasoning;
+        lastRawUsage = second.rawUsage;
+        usageRecords.push(buildUsageRecord(lastRawUsage, getCachedModelPricing(activeModel)));
+        if (!aiText) {
+          throw new Error('Respuesta vacía del modelo. Inténtalo de nuevo.');
+        }
+      } else if (parseTimeInvocation(aiText)) {
+        // Segunda invocación en el mismo turno: se ignora para evitar bucles.
+        aiText = aiText.replace(/<<HORA>>/gi, '').trim();
+      }
+
+      // Veto del Canvas: si la IA considera que la petición no requiere SVG,
+      // responde con CANVAS NO NECESARIO y la herramienta se desactiva sola.
+      const lastUserMessage = [...currentMessages].reverse().find((m) => m.role === 'user');
+      if (lastUserMessage && lastUserMessage.canvasRequested && /CANVAS NO NECESARIO:/i.test(aiText)) {
+        aiText = aiText.replace(/CANVAS NO NECESARIO:\s*/i, '').trim()
+          || 'Este mensaje no necesita un canvas visual.';
+        const inputEl = document.querySelector('chat-input');
+        if (inputEl && typeof inputEl.deactivateCanvas === 'function') {
+          inputEl.deactivateCanvas();
+        }
+      }
+
+      // Detectar si la IA quiere renombrar el chat
+      const renombreMatch = aiText.match(/<<RENAME:\s*(.+?)>>/i) || aiText.match(/\[T[IÍ]TULO:\s*(.+?)\]/i) || aiText.match(/<<T[IÍ]TULO:\s*(.+?)>>/i);
+      if (renombreMatch && renombreMatch[1]) {
+        const nuevoTitulo = renombreMatch[1].trim();
+        const chatIndex = chatHistory.findIndex(c => c.id === currentChatId);
+        if (chatIndex !== -1) {
+          chatHistory[chatIndex].title = nuevoTitulo;
+          saveState(); // Refresca panel lateral instantáneamente
+          
+          // Además, actualizar el título estilizado del interior
+          const internalTitle = document.getElementById('chatInternalTitle');
+          if (internalTitle) internalTitle.innerText = nuevoTitulo;
+        }
+        // Purificar visualmente para que el usuario no vea comandos feos
+        aiText = aiText.replace(renombreMatch[0], '').trim();
+        
+        // Si la IA fue demasiado literal y contestó SOLO con la etiqueta,
+        // rellenamos con un mensaje de respuesta natural.
+        if (aiText.length === 0) {
+          aiText = "Entendido. He actualizado el nombre de nuestra conversación en tus registros.";
+        }
+      }
+
+      // Invocación de Escenarios por la IA (usuario pidió escenario sin
+      // activar la herramienta): se intercepta el bloque y se convierte
+      // en tarjeta interactiva en el mensaje final.
+      let invokedScenario = null;
+      const scenarioParsed = parseScenarioInvocation(aiText);
+      if (scenarioParsed && !scenarioParsed.invalid) {
+        invokedScenario = {
+          scenario: scenarioParsed.scenario,
+          options: scenarioParsed.options,
+          optionA: scenarioParsed.optionA,
+          optionB: scenarioParsed.optionB,
+        };
+        aiText = aiText.replace(scenarioParsed.raw, '').trim();
+        if (!aiText) {
+          aiText = 'He preparado un escenario para ti. Elige una opción:';
+        }
+      }
+
+      // Invocación de memoria por la IA: se intercepta el bloque y se abre
+      // el visor con el diff para que el usuario apruebe antes de guardar.
+      let invokedMemoryText = null;
+      const memoryParsed = parseMemoryInvocation(aiText);
+      if (memoryParsed && !memoryParsed.invalid) {
+        invokedMemoryText = memoryParsed.proposed;
+        aiText = aiText.replace(memoryParsed.raw, '').trim();
+        if (!aiText) {
+          aiText = 'Voy a guardar esto en memoria:';
+        }
+      }
+
+      // Guardar en estado e Inyectar en DOM atómicamente
+      const finalMessage = { role: 'ai', content: aiText, timestamp: new Date().toISOString() };
+      const allToolCalls = [
+        ...(timeToolResult ? [{ name: 'hora_actual', result: timeToolResult }] : []),
+        ...executedToolCalls,
+      ];
+      if (allToolCalls.length) finalMessage.toolCalls = allToolCalls;
+      if (reasoningText) finalMessage.reasoning = reasoningText;
+      if (invokedScenario) finalMessage.invokedScenario = invokedScenario;
+      const usageRecord = mergeUsageRecords(usageRecords)
+        || buildUsageRecord(lastRawUsage, getCachedModelPricing(activeModel));
+      if (usageRecord) {
+        usageRecord.apiCalls = apiCallCount;
+        usageRecord.durationMs = Math.round(performance.now() - generationStartedAt);
+        finalMessage.usage = usageRecord;
+      }
+      // Si no hay catálogo en caché, refrescarlo en segundo plano para las próximas.
+      if (!usageRecord || !usageRecord.priced) {
+        fetchOpenRouterModels().catch(() => {});
+      }
+      currentMessages.push(finalMessage);
+      updateCurrentChat();
+      appendMessageToDOM(currentMessages[currentMessages.length - 1], currentMessages.length - 1);
+      updateTopbarUsage();
+      if (invokedMemoryText !== null) {
+        openMemoryProposalModal(invokedMemoryText);
+      }
+      return; // Éxito
+
+    } catch (error) {
+      if (error && error.name === 'AbortError') {
+        // Detenido por el usuario: conservar lo generado hasta ahora.
+        const partialText = (aiText || (streamCtrl ? streamCtrl.text : '') || '').trim();
+        const stoppedMsg = partialText
+          ? { role: 'ai', content: `${partialText}\n\n*[Generación detenida por el usuario]*`, timestamp: new Date().toISOString() }
+          : { role: 'ai', content: '*[Generación detenida]*', timestamp: new Date().toISOString() };
+        if (reasoningText) stoppedMsg.reasoning = reasoningText;
+        currentMessages.push(stoppedMsg);
+        updateCurrentChat();
+        appendMessageToDOM(stoppedMsg, currentMessages.length - 1);
+        updateTopbarUsage();
+        return;
+      }
+      lastError = error;
+      if ([401, 403, 413].includes(error?.status)) break;
+    }
+  }
+
+  if (lastError) {
+    console.error("Fallo la llamada a la API", lastError);
+    const failMsg = {
+      role: 'ai',
+      content: `**Hubo un error al intentar contactar al modelo.**\n\n\`\`\`\n${lastError.message}\n\`\`\``,
+      timestamp: new Date().toISOString()
+    };
+    currentMessages.push(failMsg);
     updateCurrentChat();
-    appendMessageToDOM(currentMessages[currentMessages.length - 1], currentMessages.length - 1);
-    
-  } catch (error) {
-    console.error("Fallo la llamada a la API", error);
-    currentMessages.push({ 
-      role: 'ai', 
-      content: `**Hubo un error al intentar contactar al modelo.**\n\n\`\`\`\n${error.message}\n\`\`\`\nVerifica que colocaste tu API Key.`
-    });
-    updateCurrentChat();
-    appendMessageToDOM(currentMessages[currentMessages.length - 1], currentMessages.length - 1);
-  } finally {
+    appendMessageToDOM(failMsg, currentMessages.length - 1);
+  }
+} finally {
     isGenerating = false;
+    currentAbortController = null;
     input.disabled = false;
-    document.getElementById('sendBtn').style.opacity = '1';
+    setSendButtonState(false);
     
     // Activar el botón de exportación de la barra superior si acabamos de iniciar la sesión
     toggleExportButton(true);
     
     const typing = document.getElementById('active-typing');
     if (typing) typing.remove();
+
+    // Retirar el panel de streaming en vivo (para el temporizador y el DOM).
+    if (streamCtrl) streamCtrl.remove();
+    else {
+      const streamEl = document.getElementById('active-stream');
+      if (streamEl) streamEl.remove();
+    }
     
     input.focus();
   }
@@ -2941,29 +5084,102 @@ async function generateAIResponse() {
 // ======================================
 // MOTOR DE SEGURIDAD Y MEMORIA (WINDOW CONTEXT)
 // ======================================
-function getTruncatedContext(messages, maxWords) {
-  let wordCount = 0;
-  const truncatedMessages = [];
-  
-  // Recorriendo desde el presente hacia el pasado más profundo
+// Estimación de coste: ~3,7 caracteres por token en texto mixto (ES/EN/código).
+const CHARS_PER_TOKEN = 3.7;
+// Una imagen multimodal ronda 1.000-1.500 tokens según resolución.
+const IMAGE_TOKEN_ESTIMATE = 1200;
+// Si no hay catálogo disponible se asume un contexto conservador.
+const MODEL_CONTEXT_FALLBACK_TOKENS = 32768;
+// Se usa el 65 % del contexto para el historial; el resto queda para la respuesta.
+const CONTEXT_BUDGET_RATIO = 0.65;
+const MIN_CONTEXT_BUDGET_TOKENS = 2048;
+// Tope de seguridad: evita enviar cientos de miles de tokens en modelos de 1M.
+const MAX_CONTEXT_BUDGET_TOKENS = 200000;
+
+function estimateTextTokens(text) {
+  if (!text) return 0;
+  return Math.max(1, Math.ceil(String(text).length / CHARS_PER_TOKEN));
+}
+
+function estimateMessageTokens(msg) {
+  if (!msg) return 0;
+  let tokens = estimateTextTokens(buildMessageText(msg));
+  if (Array.isArray(msg.images) && msg.images.length > 0) {
+    tokens += msg.images.length * IMAGE_TOKEN_ESTIMATE;
+  }
+  return tokens;
+}
+
+function getModelContextLength(modelId) {
+  if (!modelId) return 0;
+  const catalog = readOpenRouterModelsCache();
+  if (!catalog || !catalog.length) return 0;
+  const key = String(modelId).toLowerCase();
+  const found = catalog.find(m => m && typeof m.id === 'string' && m.id.toLowerCase() === key);
+  return found && found.context ? found.context : 0;
+}
+
+// Presupuesto de tokens para el historial según el contexto real del modelo.
+function getContextBudgetTokens(modelId) {
+  const contextLength = getModelContextLength(modelId) || MODEL_CONTEXT_FALLBACK_TOKENS;
+  const budget = Math.floor(contextLength * CONTEXT_BUDGET_RATIO);
+  return Math.max(MIN_CONTEXT_BUDGET_TOKENS, Math.min(MAX_CONTEXT_BUDGET_TOKENS, budget));
+}
+
+// Recorta un mensaje que por sí solo no cabe en el presupuesto. Conserva las
+// imágenes y recorta el texto, que es lo que puede ser enorme (RAG incluido).
+function trimMessageToBudget(msg, budgetTokens) {
+  const images = Array.isArray(msg.images) ? msg.images : [];
+  const imageTokens = images.length * IMAGE_TOKEN_ESTIMATE;
+  const textBudget = Math.max(400, budgetTokens - imageTokens);
+  const fullText = buildMessageText(msg);
+  const marker = '\n\n[…contenido recortado para respetar el límite de contexto…]';
+  // Se descuenta el marcador para no pasarse del presupuesto al añadirlo.
+  const maxChars = Math.max(400, Math.floor(textBudget * CHARS_PER_TOKEN) - marker.length);
+
+  if (fullText.length <= maxChars) return msg;
+
+  const clipped = fullText.slice(0, maxChars);
+  return {
+    role: msg.role,
+    // El texto recortado ya incluye escenario/RAG: se limpian para no duplicar.
+    content: `${clipped}${marker}`,
+    ...(images.length ? { images } : {}),
+  };
+}
+
+function getTruncatedContext(messages, maxTokens) {
+  if (!Array.isArray(messages) || messages.length === 0) return [];
+
+  const budget = Math.max(MIN_CONTEXT_BUDGET_TOKENS, Number(maxTokens) || 0);
+  const selected = [];
+  let usedTokens = 0;
+
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i];
-    // Estimación rápida de palabras (separadas por grupos de espacios)
-    const count = (msg.content.match(/\\S+/g) || []).length;
-    
-    // Si metiendo al siguiente sobrepasamos el borde, cortamos
-    if (wordCount + count > maxWords) {
-      console.warn(`[AXIOM Memory Pacing] Límite interactivo superado. Ocultando mensajes pasados (Índices < ${i}) para evitar colapso de Tokens.`);
-      break; 
+    const isLatest = i === messages.length - 1;
+    const tokens = estimateMessageTokens(msg);
+
+    // El mensaje más reciente viaja siempre: sin él se enviaría una petición
+    // sin la pregunta actual. Si no cabe, se recorta su contenido.
+    if (isLatest) {
+      const fitted = tokens > budget ? trimMessageToBudget(msg, budget) : msg;
+      selected.unshift(fitted);
+      usedTokens += estimateMessageTokens(fitted);
+      continue;
     }
-    
-    wordCount += count;
-    // Metemos "al inicio" de nuestro paquete temporal para que sigan el flujo real cronológico
-    truncatedMessages.unshift(msg);
+
+    if (usedTokens + tokens > budget) {
+      console.warn(`[AXIOM Memory Pacing] Límite de contexto alcanzado. Se omiten los ${i + 1} mensajes más antiguos.`);
+      break;
+    }
+
+    selected.unshift(msg);
+    usedTokens += tokens;
   }
-  
-  console.log(`[AXIOM Info] Ventana enviada: ${truncatedMessages.length} turnos (~${wordCount} / ${maxWords} palabras útiles).`);
-  return truncatedMessages;
+
+  console.log(`[AXIOM Info] Ventana enviada: ${selected.length} de ${messages.length} turnos (~${usedTokens} / ${budget} tokens estimados).`);
+  return selected;
 }
 
 // ======================================

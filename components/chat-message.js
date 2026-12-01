@@ -71,6 +71,58 @@ class ChatMessage extends HTMLElement {
       `;
     }
     
+    // Uso individual de esta respuesta (tokens/coste reportados por la API)
+    let usage = null;
+    try {
+      const rawUsage = this.getAttribute('data-usage');
+      if (rawUsage) usage = JSON.parse(decodeURIComponent(rawUsage));
+    } catch { usage = null; }
+
+    let usageHtml = '';
+    if (usage && (Number(usage.totalTokens) > 0 || Number(usage.cost) > 0)) {
+      const fmtTok = (n) => Math.round(Number(n) || 0).toLocaleString('es-ES');
+      const fmtUsd = (n) => `$${(Number(n) || 0).toFixed(4)}`;
+      const perMillion = (cost, tokens) => tokens > 0
+        ? `$${((Number(cost) || 0) / tokens * 1000000).toFixed(2)}/M`
+        : '—';
+      const subRows = [
+        Number(usage.reasoningTokens) > 0
+          ? `<div class="msg-usage-row msg-usage-row-sub"><span>Razonamiento</span><span>${fmtTok(usage.reasoningTokens)} tok</span><span>incl. en salida</span></div>` : '',
+        Number(usage.cachedTokens) > 0
+          ? `<div class="msg-usage-row msg-usage-row-sub"><span>De caché (lectura)</span><span>${fmtTok(usage.cachedTokens)} tok</span><span>incl. en entrada</span></div>` : '',
+      ].join('');
+
+      const apiCalls = Number(usage.apiCalls) || 1;
+      const callsSuffix = apiCalls > 1 ? ` · ${apiCalls} llamadas` : '';
+      const durationSec = Number(usage.durationMs) > 0 ? Number(usage.durationMs) / 1000 : 0;
+      const tokPerSec = durationSec > 0 && Number(usage.completionTokens) > 0
+        ? Number(usage.completionTokens) / durationSec
+        : 0;
+      const formatSpeed = (value) => value >= 100 ? String(Math.round(value)) : value.toFixed(1);
+      const speedSuffix = tokPerSec > 0 ? ` · ${formatSpeed(tokPerSec)} tok/s` : '';
+      const speedRow = tokPerSec > 0
+        ? `<div class="msg-usage-row"><span>Velocidad media</span><span>${formatSpeed(tokPerSec)} tok/s</span><span>en ${durationSec.toFixed(1)}s</span></div>`
+        : '';
+      usageHtml = `
+        <div class="msg-usage">
+          <button class="msg-usage-toggle" type="button" aria-expanded="false" title="Ver desglose de tokens y coste de esta respuesta">
+            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/></svg>
+            <span>${fmtTok(usage.totalTokens)} tok · ${fmtUsd(usage.cost)}${callsSuffix}${speedSuffix}</span>
+            <svg class="msg-usage-chevron" width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+          </button>
+          <div class="msg-usage-details" hidden>
+            <div class="msg-usage-row"><span>Entrada</span><span>${fmtTok(usage.promptTokens)} tok</span><span>${fmtUsd(usage.promptCost)}</span></div>
+            <div class="msg-usage-row"><span>Salida</span><span>${fmtTok(usage.completionTokens)} tok</span><span>${fmtUsd(usage.completionCost)}</span></div>
+            ${subRows}
+            <div class="msg-usage-row"><span>Llamadas a la API</span><span>${apiCalls} ${apiCalls === 1 ? 'llamada' : 'llamadas'}</span><span></span></div>
+            ${speedRow}
+            <div class="msg-usage-row msg-usage-row-total"><span>Total</span><span>${fmtTok(usage.totalTokens)} tok</span><span>${fmtUsd(usage.cost)}</span></div>
+            <div class="msg-usage-pricing">Precios: ${perMillion(usage.promptCost, usage.promptTokens)} entrada · ${perMillion(usage.completionCost, usage.completionTokens)} salida</div>
+          </div>
+        </div>
+      `;
+    }
+
     this.innerHTML = `
       ${avatarHtml}
       <div class="msg-content">
@@ -82,14 +134,34 @@ class ChatMessage extends HTMLElement {
           ${content}
         </div>
         ${actionsHtml}
+        ${usageHtml}
       </div>
     `;
+
+    // Desglose de uso por respuesta (expandible)
+    const usageToggle = this.querySelector('.msg-usage-toggle');
+    const usageDetails = this.querySelector('.msg-usage-details');
+    if (usageToggle && usageDetails) {
+      usageToggle.addEventListener('click', () => {
+        const isOpen = !usageDetails.hidden;
+        usageDetails.hidden = isOpen;
+        usageToggle.setAttribute('aria-expanded', String(!isOpen));
+        usageToggle.classList.toggle('open', !isOpen);
+      });
+    }
+
 
     // Event listeners para los botones de acción
     const copyBtn = this.querySelector('.copy-action');
     if (copyBtn) {
       copyBtn.addEventListener('click', () => {
-        const textContent = this.querySelector('.msg-text').innerText;
+        // Copiar solo la respuesta: excluir el bloque plegable de razonamiento.
+        const msgTextEl = this.querySelector('.msg-text');
+        const clone = msgTextEl ? msgTextEl.cloneNode(true) : null;
+        if (clone) {
+          clone.querySelectorAll('.reasoning-details, .tool-execution-chip').forEach(el => el.remove());
+        }
+        const textContent = clone ? clone.innerText : '';
         
         try {
           const textarea = document.createElement('textarea');
@@ -213,6 +285,22 @@ class ChatMessage extends HTMLElement {
           }
           pre.style.display = 'block';
         }
+      });
+    });
+
+    // Alternar vista previa / código en bloques SVG
+    const svgToggleBtns = this.querySelectorAll('.svg-toggle-btn');
+    svgToggleBtns.forEach(btn => {
+      btn.addEventListener('click', () => {
+        const block = btn.closest('.code-block');
+        if (!block) return;
+        const preview = block.querySelector('.svg-preview');
+        const code = block.querySelector('.svg-code');
+        if (!preview || !code) return;
+        const showingPreview = !preview.hidden;
+        preview.hidden = showingPreview;
+        code.hidden = !showingPreview;
+        btn.textContent = showingPreview ? 'Ver vista previa' : 'Ver código';
       });
     });
 

@@ -44,7 +44,31 @@
 
 <script src="js/app.js"></script>
 <script>
-  if ('serviceWorker' in navigator) {
+  // El service worker cachea el app shell y, en local, puede servir una
+  // version antigua aunque reinicies el servidor (network-first solo cae a
+  // cache si la red falla). En desarrollo no se registra y se limpia lo que
+  // hubiera quedado de sesiones anteriores.
+  (function () {
+    if (!('serviceWorker' in navigator)) return;
+
+    const isLocalDev = ['localhost', '127.0.0.1', '::1', '[::1]'].includes(location.hostname);
+
+    if (isLocalDev) {
+      window.addEventListener('load', async () => {
+        try {
+          const registrations = await navigator.serviceWorker.getRegistrations();
+          await Promise.all(registrations.map((registration) => registration.unregister()));
+          if (window.caches) {
+            const keys = await caches.keys();
+            await Promise.all(keys.map((key) => caches.delete(key)));
+          }
+        } catch (error) {
+          console.warn('No se pudo limpiar el service worker en desarrollo:', error);
+        }
+      });
+      return;
+    }
+
     window.addEventListener('load', async () => {
       try {
         await navigator.serviceWorker.register('./sw.js');
@@ -52,7 +76,7 @@
         console.error('No se pudo registrar el service worker:', error);
       }
     });
-  }
+  })();
 </script>
 </body>
 </html>

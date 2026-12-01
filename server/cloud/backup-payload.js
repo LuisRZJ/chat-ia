@@ -1,21 +1,26 @@
 const crypto = require('crypto');
 
+const BACKUP_VERSION = 2;
 const BACKUP_KEYS = [
-  'axiom_api_key',
   'axiom_model',
   'axiom_custom_model',
   'axiom_theme',
   'axiom_chats',
   'axiom_projects',
+  'axiom_user_models',
+  'axiom_extended_context',
+  'axiom_extended_context_max',
 ];
 
 const BACKUP_DEFAULTS = {
-  axiom_api_key: '',
   axiom_model: '',
   axiom_custom_model: '',
   axiom_theme: 'auto',
   axiom_chats: '[]',
   axiom_projects: '[]',
+  axiom_user_models: '[]',
+  axiom_extended_context: '',
+  axiom_extended_context_max: '4000',
 };
 
 function stableStringify(value) {
@@ -32,23 +37,28 @@ function stableStringify(value) {
   return `{${mapped.join(',')}}`;
 }
 
-function normalizeBackupData(rawData) {
+function normalizeBackupData(rawData, keys = BACKUP_KEYS) {
   const normalized = {};
 
-  BACKUP_KEYS.forEach((key) => {
+  keys.forEach((key) => {
     const hasKey = rawData && Object.prototype.hasOwnProperty.call(rawData, key);
-    const rawValue = hasKey ? rawData[key] : BACKUP_DEFAULTS[key];
-
-    if (rawValue === null || rawValue === undefined) {
-      normalized[key] = BACKUP_DEFAULTS[key];
-      return;
-    }
-
-    normalized[key] = String(rawValue);
+    const rawValue = hasKey ? rawData[key] : undefined;
+    normalized[key] = String(rawValue ?? BACKUP_DEFAULTS[key] ?? '');
   });
 
   return normalized;
 }
+
+// La clave antigua solo se lee para verificar los checksums del formato 1.
+const legacyKeys = ['axiom_api_key', ...BACKUP_KEYS];
+const legacyKeysWithoutContext = legacyKeys.filter(
+  (key) => key !== 'axiom_extended_context' && key !== 'axiom_extended_context_max'
+);
+const LEGACY_BACKUP_KEY_SETS = [
+  legacyKeys,
+  legacyKeysWithoutContext,
+  legacyKeysWithoutContext.filter((key) => key !== 'axiom_user_models'),
+];
 
 function computeChecksum(data) {
   const serialized = stableStringify(data);
@@ -59,7 +69,7 @@ function computeChecksum(data) {
 function buildBackupPayload(rawData) {
   const data = normalizeBackupData(rawData);
   return {
-    version: 1,
+    version: BACKUP_VERSION,
     source: 'axiom-web',
     modifiedAt: new Date().toISOString(),
     checksum: computeChecksum(data),
@@ -78,14 +88,20 @@ function parseBackupPayload(content) {
     throw new Error('El respaldo remoto no contiene el bloque de datos esperado.');
   }
 
-  const normalizedData = normalizeBackupData(parsed.data);
-  const expectedChecksum = computeChecksum(normalizedData);
-  if (parsed.checksum !== expectedChecksum) {
+  const version = Number(parsed.version) || 1;
+  const checksumKeySets = version === 1 ? LEGACY_BACKUP_KEY_SETS : [BACKUP_KEYS];
+  const checksumValid = checksumKeySets.some(
+    (keys) => computeChecksum(normalizeBackupData(parsed.data, keys)) === parsed.checksum
+  );
+  if (!checksumValid) {
     throw new Error('Checksum invalido en el respaldo remoto.');
   }
 
+  // La restauración solo recibe los campos actuales.
+  const normalizedData = normalizeBackupData(parsed.data);
+
   return {
-    version: Number(parsed.version) || 1,
+    version,
     source: parsed.source || 'axiom-web',
     modifiedAt: parsed.modifiedAt || null,
     checksum: parsed.checksum,

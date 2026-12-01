@@ -32,9 +32,12 @@ module.exports = async function handler(req, res) {
     });
   } catch (error) {
     console.error('Error en /api/cloud/unlock:', error);
+    const timedOut = error && error.status === 408;
     return res.status(error.status || 500).json({
       success: false,
-      error: 'No se pudo desbloquear el acceso cloud.',
+      error: timedOut
+        ? 'El servidor tardo demasiado en recibir la solicitud. Intentalo de nuevo.'
+        : 'No se pudo desbloquear el acceso cloud.',
     });
   }
 };

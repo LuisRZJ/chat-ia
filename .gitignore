@@ -1,0 +1,16 @@
+# Secretos locales (NUNCA subir a git: el repo es publico)
+.env
+.env.*
+!.env.example
+
+# Dependencias / artefactos
+node_modules/
+.vercel/
+dist/
+*.log
+npm-debug.log*
+
+# Sistema
+.DS_Store
+Thumbs.db
+desktop.ini
